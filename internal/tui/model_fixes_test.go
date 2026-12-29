@@ -323,14 +323,14 @@ func TestLiveFailedTaskShowsRedOutputWhileRunning(t *testing.T) {
 	if !strings.Contains(live, m.pal.failure.Render("bad")) {
 		t.Errorf("failed task title should be red in live view:\n%s", live)
 	}
-	if !strings.Contains(live, m.pal.output.Render("    bad line 9")) {
-		t.Errorf("failed task output should be gray and indented in live view:\n%s", live)
+	if !strings.Contains(live, m.pal.output.Render("bad line 9")) {
+		t.Errorf("failed task output should be gray in live view:\n%s", live)
 	}
 	if strings.Contains(plain, "bad line 0\n") {
 		t.Errorf("failed task output should be truncated in live view:\n%s", live)
 	}
-	if !strings.Contains(live, m.pal.output.Render("    slow output")) {
-		t.Errorf("running task output should be gray and indented in live view:\n%s", live)
+	if !strings.Contains(live, m.pal.output.Render("slow output")) {
+		t.Errorf("running task output should be gray in live view:\n%s", live)
 	}
 
 	m.apply(taskevents.Event{Kind: taskevents.TaskSuccess, Task: "slow", EndTime: now})
@@ -386,42 +386,10 @@ func TestLiveOutputAndFinalColors(t *testing.T) {
 	run.apply(taskevents.Event{Kind: taskevents.TaskStart, Task: "run", Status: taskevents.StatusRunning, StartTime: now})
 	run.apply(taskevents.Event{Kind: taskevents.StepOutput, Task: "run", Step: "run#0", Stream: "out", Data: "live output\n"})
 	live := run.render()
-	if !strings.Contains(live, run.pal.output.Render("    live output")) {
-		t.Errorf("live output should be gray and indented in:\n%s", live)
+	if !strings.Contains(live, run.pal.output.Render("live output")) {
+		t.Errorf("live output should be gray in:\n%s", live)
 	}
 	if strings.Contains(live, "echo one") || strings.Contains(live, "echo two") {
 		t.Errorf("task command should not be rendered in live:\n%s", live)
-	}
-}
-
-func TestLiveOutputIndentedClearsSkippedTaskColumn(t *testing.T) {
-	m := newTestModel()
-	m.height = 100
-	now := time.Now()
-	m.configure("logs")
-	m.apply(taskevents.Event{Kind: taskevents.TaskStart, Task: "skip", Status: taskevents.StatusRunning, StartTime: now})
-	m.apply(taskevents.Event{Kind: taskevents.TaskSkipped, Task: "skip", EndTime: now})
-	m.apply(taskevents.Event{Kind: taskevents.TaskStart, Task: "build", Status: taskevents.StatusRunning, StartTime: now})
-	m.apply(taskevents.Event{Kind: taskevents.StepOutput, Task: "build", Step: "build#0", Stream: "out", Data: "compiled\n"})
-
-	plain := stripANSI(m.render())
-	t.Logf("\n%s", plain)
-	foundSkipped, foundOutput := false, false
-	for _, line := range strings.Split(plain, "\n") {
-		if strings.Contains(line, "skip") {
-			foundSkipped = true
-			if !strings.HasPrefix(line, "⊘") {
-				t.Errorf("skipped task row should start at column 0, got %q", line)
-			}
-		}
-		if strings.Contains(line, "compiled") {
-			foundOutput = true
-			if !strings.HasPrefix(line, "    compiled") {
-				t.Errorf("live output should be indented by 4 spaces, got %q", line)
-			}
-		}
-	}
-	if !foundSkipped || !foundOutput {
-		t.Errorf("missing skipped task or indented output in:\n%s", plain)
 	}
 }

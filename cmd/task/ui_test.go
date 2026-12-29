@@ -2,27 +2,28 @@ package main
 
 import "testing"
 
+func strptr(s string) *string { return &s }
+
 func TestResolveRenderUI(t *testing.T) {
 	tests := []struct {
 		name     string
-		cliUI    string
-		cliSet   bool
+		cliUI    *string
 		taskfile string
 		env      string
 		want     string
 		wantErr  bool
 	}{
-		{name: "default plain", cliSet: false, want: "plain"},
-		{name: "taskfile tui", cliSet: false, taskfile: "tui", want: "rich"},
-		{name: "env tui", cliSet: false, env: "tui", want: "rich"},
-		{name: "taskfile plain", cliSet: false, taskfile: "plain", want: "plain"},
-		{name: "explicit plain overrides tui", cliUI: "plain", cliSet: true, taskfile: "tui", want: "plain"},
-		{name: "explicit rich overrides plain", cliUI: "rich", cliSet: true, taskfile: "plain", want: "rich"},
-		{name: "invalid ui", cliUI: "both", cliSet: true, wantErr: true},
+		{name: "default plain", want: "plain"},
+		{name: "taskfile tui", taskfile: "tui", want: "rich"},
+		{name: "env tui", env: "tui", want: "rich"},
+		{name: "taskfile plain", taskfile: "plain", want: "plain"},
+		{name: "explicit plain overrides tui", cliUI: strptr("plain"), taskfile: "tui", want: "plain"},
+		{name: "explicit rich overrides plain", cliUI: strptr("rich"), taskfile: "plain", want: "rich"},
+		{name: "invalid ui", cliUI: strptr("both"), wantErr: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := resolveRenderUI(tt.cliUI, tt.cliSet, tt.taskfile, tt.env)
+			got, err := resolveRenderUI(tt.cliUI, tt.taskfile, tt.env)
 			if tt.wantErr {
 				if err == nil {
 					t.Fatalf("expected error, got %q", got)

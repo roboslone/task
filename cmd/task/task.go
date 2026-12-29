@@ -216,7 +216,7 @@ func run() (err error) {
 	// The TUI is opt-in and only for interactive terminals. An explicit --ui rich
 	// without a TTY is an error; an implicit config request falls back to
 	// normal output. --ui plain forces normal output.
-	ui, err := resolveRenderUI(flags.UI, flags.UISet, e.Taskfile.Render, os.Getenv("TASK_RENDER"))
+	ui, err := resolveRenderUI(flags.UI, e.Taskfile.Render, os.Getenv("TASK_RENDER"))
 	if err != nil {
 		return err
 	}
@@ -224,7 +224,7 @@ func run() (err error) {
 	if ui == "rich" && !flags.Dry && !flags.Summary && !flags.Status && !listOptions.ShouldListTasks() {
 		tuiEnabled = true
 		if !term.IsTerminal() {
-			if flags.UISet {
+			if flags.UI != nil {
 				return fmt.Errorf("task: --ui rich requires an interactive terminal (stdin and stdout must be TTYs)")
 			}
 			tuiEnabled = false
@@ -275,11 +275,11 @@ func run() (err error) {
 	return nil
 }
 
-// resolveRenderUI decides the renderer. An explicit --ui wins over the
-// Taskfile render field and TASK_RENDER; otherwise the Taskfile/env can opt
-// into rich, and the default is plain.
-func resolveRenderUI(cliUI string, cliSet bool, taskfileRender, envRender string) (string, error) {
-	if !cliSet {
+// resolveRenderUI decides the renderer. A nil --ui means it was not set, so
+// the Taskfile render field and TASK_RENDER can opt into rich; otherwise the
+// default is plain. An explicit --ui wins over both.
+func resolveRenderUI(cliUI *string, taskfileRender, envRender string) (string, error) {
+	if cliUI == nil {
 		render := taskfileRender
 		if render == "" {
 			render = envRender
@@ -289,12 +289,12 @@ func resolveRenderUI(cliUI string, cliSet bool, taskfileRender, envRender string
 		}
 		return "plain", nil
 	}
-	switch cliUI {
+	switch *cliUI {
 	case "plain":
 		return "plain", nil
 	case "rich":
 		return "rich", nil
 	default:
-		return "", fmt.Errorf("task: --ui must be plain or rich (got %q)", cliUI)
+		return "", fmt.Errorf("task: --ui must be plain or rich (got %q)", *cliUI)
 	}
 }

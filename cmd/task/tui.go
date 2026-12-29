@@ -21,6 +21,12 @@ type tuiSession struct {
 }
 
 func startTUISession(e *task.Executor, concurrency int, noColor bool) (*tuiSession, error) {
+	// Keep going after a failure so the final screen shows every requested
+	// task and every failure. The sequential engine stops at the first error
+	// and fail-fast cancels the parallel group.
+	e.Failfast = false
+	e.Parallel = true
+
 	logDir := filepath.Join(e.Dir, "logs")
 	r, err := tui.NewRunner(tui.Options{
 		LogDir:      logDir,

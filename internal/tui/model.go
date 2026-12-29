@@ -463,7 +463,9 @@ func (m *model) liveLines(budget int) []string {
 			continue
 		}
 		for _, line := range m.outputLines(v, budget) {
-			lines = append(lines, m.pal.output.Render(line))
+			// Indent gray output so it doesn't collide with the task row
+			// column (skipped/cancelled rows start at column 0).
+			lines = append(lines, m.pal.output.Render("    "+line))
 		}
 	}
 	return lines

@@ -7,6 +7,7 @@ import (
 	"unicode/utf8"
 
 	"charm.land/bubbles/v2/spinner"
+	"charm.land/bubbles/v2/stopwatch"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/mattn/go-runewidth"
@@ -43,6 +44,7 @@ type taskView struct {
 	partial  string
 	lastLine string
 	warnings []string
+	clk      stopwatch.Model
 }
 
 type palette struct {
@@ -125,22 +127,18 @@ func newModel(concurrency int, noColor bool, logPath string) *model {
 		startTime:   time.Now(),
 		dropped:     new(int64),
 		lastOut:     make(map[string]time.Time),
-		spin:        spinner.New(),
+		spin:        spinner.New(spinner.WithSpinner(spinner.Dot)),
 	}
 }
 
 func (m *model) Init() tea.Cmd {
-	return tea.Batch(
-		spinnerTick(m.spin),
-		tea.Every(250*time.Millisecond, func(time.Time) tea.Msg { return tickMsg{} }),
-	)
+	return spinnerTick(m.spin)
 }
 
 func spinnerTick(m spinner.Model) tea.Cmd {
 	return func() tea.Msg { return m.Tick() }
 }
 
-type tickMsg struct{}
 type batchMsg struct{ evs []taskevents.Event }
 type fallbackMsg struct{}
 type quitMsg struct{}
@@ -156,27 +154,48 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	case batchMsg:
+		var cmds []tea.Cmd
 		for _, ev := range msg.evs {
-			m.apply(ev)
+			if cmd := m.apply(ev); cmd != nil {
+				cmds = append(cmds, cmd)
+			}
 		}
-		return m, nil
+		if len(cmds) == 0 {
+			return m, nil
+		}
+		return m, tea.Batch(cmds...)
 	case taskevents.Event:
-		m.apply(msg)
+		cmd := m.apply(msg)
 		if msg.Kind == taskevents.RunFinished {
-			// Leave the final frame on screen for a moment before exiting so
-			// it is definitely rendered (and captured) before the program stops.
-			return m, tea.Tick(200*time.Millisecond, func(time.Time) tea.Msg { return quitMsg{} })
+			if cmd == nil {
+				return m, tea.Tick(200*time.Millisecond, func(time.Time) tea.Msg { return quitMsg{} })
+			}
+			return m, tea.Batch(cmd, tea.Tick(200*time.Millisecond, func(time.Time) tea.Msg { return quitMsg{} }))
 		}
-		return m, nil
+		return m, cmd
 	case fallbackMsg:
 		m.follow = false
 		return m, tea.Quit
+	case stopwatch.TickMsg:
+		var cmds []tea.Cmd
+		for _, v := range m.tasks {
+			if v == nil {
+				continue
+			}
+			var cmd tea.Cmd
+			v.clk, cmd = v.clk.Update(msg)
+			if cmd != nil {
+				cmds = append(cmds, cmd)
+			}
+		}
+		if len(cmds) == 0 {
+			return m, nil
+		}
+		return m, tea.Batch(cmds...)
 	case spinner.TickMsg:
 		var cmd tea.Cmd
 		m.spin, cmd = m.spin.Update(msg)
 		return m, cmd
-	case tickMsg:
-		return m, nil
 	case quitMsg:
 		return m, tea.Quit
 	case tea.KeyPressMsg:
@@ -243,7 +262,7 @@ func (m *model) index(name string) int {
 	return -1
 }
 
-func (m *model) apply(ev taskevents.Event) {
+func (m *model) apply(ev taskevents.Event) tea.Cmd {
 	switch ev.Kind {
 	case taskevents.RunStarted:
 		m.tasks = make(map[string]*taskView)
@@ -300,6 +319,8 @@ func (m *model) apply(ev taskevents.Event) {
 		if m.follow {
 			m.selectTask(ev.Task)
 		}
+		v.clk = stopwatch.New(stopwatch.WithInterval(250 * time.Millisecond))
+		return v.clk.Start()
 	case taskevents.TaskSuccess:
 		v := m.task(ev.Task)
 		v.status = statusSuccess
@@ -348,6 +369,16 @@ func (m *model) apply(ev taskevents.Event) {
 			v.warnings = append(v.warnings, fmt.Sprintf("command %s exited %d%s", shortStep(ev.Step), ev.ExitCode, stepSuffix(ev.Error)))
 		}
 	}
+	var cmds []tea.Cmd
+	for _, v := range m.tasks {
+		if v.status != statusRunning && v.clk.Running() {
+			cmds = append(cmds, v.clk.Stop())
+		}
+	}
+	if len(cmds) == 0 {
+		return nil
+	}
+	return tea.Batch(cmds...)
 }
 
 func (m *model) task(name string) *taskView {
@@ -395,6 +426,15 @@ func (v *taskView) addLine(raw string) {
 }
 
 func (v *taskView) elapsed() time.Duration {
+	if v.status == statusRunning {
+		if d := v.clk.Elapsed(); d > 0 {
+			return d
+		}
+		if !v.start.IsZero() {
+			return time.Since(v.start)
+		}
+		return 0
+	}
 	end := v.end
 	if end.IsZero() {
 		end = time.Now()

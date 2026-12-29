@@ -25,8 +25,8 @@ func TestUpToDateRender(t *testing.T) {
 	})
 	out := m.render()
 	t.Logf("\n%s", out)
-	if !strings.Contains(out, "UPDATED") {
-		t.Fatalf("expected UPDATED in output:\n%s", out)
+	if !strings.Contains(out, "≡") || !strings.Contains(out, "cached") {
+		t.Fatalf("expected UPDATED/cached in output:\n%s", out)
 	}
 }
 
@@ -38,7 +38,7 @@ func TestMinimalRenderSuccessHasNoLogOrChrome(t *testing.T) {
 	m.apply(taskevents.Event{Kind: taskevents.TaskSuccess, Task: "build", EndTime: time.Now()})
 	m.apply(taskevents.Event{Kind: taskevents.RunFinished, Success: true})
 	out := m.render()
-	for _, want := range []string{"build", "OK"} {
+	for _, want := range []string{"build", "✓"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q in:\n%s", want, out)
 		}
@@ -58,7 +58,7 @@ func TestMinimalRenderFailureShowsLog(t *testing.T) {
 	m.apply(taskevents.Event{Kind: taskevents.TaskFailure, Task: "build", Error: "boom", EndTime: time.Now()})
 	m.apply(taskevents.Event{Kind: taskevents.RunFinished, Success: false, LogPath: "logs/build.log"})
 	out := m.render()
-	if !strings.Contains(out, "FAIL") || !strings.Contains(out, "logs/build.log") {
+	if !strings.Contains(out, "✗") || !strings.Contains(out, "logs/build.log") {
 		t.Errorf("expected FAIL and log path in:\n%s", out)
 	}
 	for _, unwanted := range []string{"task TUI", "0 ok", "1 ok"} {
@@ -154,7 +154,7 @@ func TestLiveShowsOutputAndTiming(t *testing.T) {
 			t.Errorf("missing %q in:\n%s", want, out)
 		}
 	}
-	if !regexp.MustCompile(`RUNNING slow \d+s`).MatchString(plain) {
+	if !regexp.MustCompile(`slow \d+s`).MatchString(plain) {
 		t.Errorf("missing live timing in:\n%s", out)
 	}
 }
@@ -188,7 +188,7 @@ func TestFinalKeepsFastAndSlowWithTimings(t *testing.T) {
 	m.apply(taskevents.Event{Kind: taskevents.RunFinished, Success: true})
 	out := m.render()
 	t.Logf("\n%s", out)
-	for _, want := range []string{"fast", "slow", "OK", "1s", "8s"} {
+	for _, want := range []string{"fast", "slow", "✓", "1s", "8s"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q in:\n%s", want, out)
 		}

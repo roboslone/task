@@ -6,6 +6,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"charm.land/bubbles/v2/spinner"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/mattn/go-runewidth"
@@ -105,6 +106,7 @@ type model struct {
 
 	dropped *int64
 	live    []string
+	spin    spinner.Model
 
 	onInterrupt func()
 	interrupted bool
@@ -123,11 +125,19 @@ func newModel(concurrency int, noColor bool, logPath string) *model {
 		logPath:     logPath,
 		startTime:   time.Now(),
 		dropped:     new(int64),
+		spin:        spinner.New(),
 	}
 }
 
 func (m *model) Init() tea.Cmd {
-	return tea.Every(250*time.Millisecond, func(time.Time) tea.Msg { return tickMsg{} })
+	return tea.Batch(
+		spinnerTick(m.spin),
+		tea.Every(250*time.Millisecond, func(time.Time) tea.Msg { return tickMsg{} }),
+	)
+}
+
+func spinnerTick(m spinner.Model) tea.Cmd {
+	return func() tea.Msg { return m.Tick() }
 }
 
 type tickMsg struct{}
@@ -161,6 +171,10 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case fallbackMsg:
 		m.follow = false
 		return m, tea.Quit
+	case spinner.TickMsg:
+		var cmd tea.Cmd
+		m.spin, cmd = m.spin.Update(msg)
+		return m, cmd
 	case tickMsg:
 		return m, nil
 	case quitMsg:
@@ -614,18 +628,43 @@ func (m *model) renderFinal() string {
 	return fitLines(lines, m.width, m.height)
 }
 
+const indicatorWidth = 2
+
 func (m *model) listRow(v *taskView) string {
-	label := statusLabel(v.status)
-	style := m.statusStyle(v.status)
 	name := v.name
 	if v.status != statusRunning && v.status != statusFailure {
 		name = m.pal.muted.Render(name)
 	}
-	line := style.Render(label) + " " + name + " " + m.pal.muted.Render(m.duration(v))
-	if v.status == statusRunning {
-		line = m.pal.accent.Render(line)
+	return truncate(m.indicator(v)+name+" "+m.pal.muted.Render(m.duration(v)), m.width)
+}
+
+// indicator renders a fixed-width status cell so the task name column does
+// not move as statuses change. Done/failed/running use check/cross/spinner;
+// the other states use single-width symbols, all padded to the same width.
+func (m *model) indicator(v *taskView) string {
+	sym := "○"
+	switch v.status {
+	case statusSuccess:
+		sym = "✓"
+	case statusFailure:
+		sym = "✗"
+	case statusRunning:
+		sym = m.spin.View()
+	case statusUpToDate:
+		sym = "≡"
+	case statusSkipped:
+		sym = "⊘"
+	case statusCancelled:
+		sym = "◌"
 	}
-	return truncate(line, m.width)
+	return m.statusStyle(v.status).Render(padIndicator(sym, indicatorWidth))
+}
+
+func padIndicator(s string, w int) string {
+	if d := w - runewidth.StringWidth(s); d > 0 {
+		return s + strings.Repeat(" ", d)
+	}
+	return runewidth.Truncate(s, w, "")
 }
 
 func (m *model) duration(v *taskView) string {
@@ -663,25 +702,6 @@ func (m *model) statusStyle(s viewStatus) lipgloss.Style {
 		return m.pal.skipped
 	default:
 		return m.pal.muted
-	}
-}
-
-func statusLabel(s viewStatus) string {
-	switch s {
-	case statusRunning:
-		return "RUNNING"
-	case statusSuccess:
-		return "OK"
-	case statusFailure:
-		return "FAIL"
-	case statusSkipped:
-		return "SKIP"
-	case statusUpToDate:
-		return "UPDATED"
-	case statusCancelled:
-		return "CANCEL"
-	default:
-		return "PENDING"
 	}
 }
 

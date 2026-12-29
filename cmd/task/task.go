@@ -27,7 +27,7 @@ import (
 
 func main() {
 	if err := run(); err != nil {
-		if lastRunInterrupted {
+		if isTUIInterrupted(err) {
 			os.Exit(130)
 		}
 		l := &logger.Logger{
@@ -50,9 +50,6 @@ func main() {
 		l.Errf(logger.Red, "%v\n", err)
 		os.Exit(errors.CodeUnknown)
 	}
-	if lastRunInterrupted {
-		os.Exit(130)
-	}
 	os.Exit(errors.CodeOk)
 }
 
@@ -68,7 +65,7 @@ func emitCIErrorAnnotation(err error) {
 	fmt.Fprintf(os.Stdout, "::error title=Task failed::%v\n", err)
 }
 
-func run() (err error) {
+func run() error {
 	// Dispatched before flag validation: the args after __complete are the
 	// user's command line, not Task's own flags.
 	if complete.IsActive() {
@@ -238,12 +235,15 @@ func run() (err error) {
 	}
 
 	var session *tuiSession
+	var runErr error
 	if tuiEnabled {
 		session, err = startTUISession(e, e.Concurrency, !flags.Color)
 		if err != nil {
 			return err
 		}
-		defer func() { session.finish(err) }()
+		// finish needs the original run error, not the wrapped sentinel
+		// returned to main.
+		defer func() { session.finish(runErr) }()
 		session.runner.SetInterruptHandler(func() {
 			e.InterruptTUI()
 			cancel()
@@ -265,14 +265,8 @@ func run() (err error) {
 		return e.Status(ctx, calls...)
 	}
 
-	err = e.Run(ctx, calls...)
-	if err != nil {
-		if session != nil && e.TUIInterrupted() {
-			lastRunInterrupted = true
-		}
-		return err
-	}
-	return nil
+	runErr = e.Run(ctx, calls...)
+	return interruptedError(runErr, session != nil && e.TUIInterrupted())
 }
 
 // resolveRenderUI decides the renderer. A nil --ui means it was not set, so

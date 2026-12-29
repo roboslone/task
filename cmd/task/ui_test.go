@@ -1,6 +1,9 @@
 package main
 
-import "testing"
+import (
+	"errors"
+	"testing"
+)
 
 func strptr(s string) *string { return &s }
 
@@ -39,5 +42,22 @@ func TestResolveRenderUI(t *testing.T) {
 				t.Errorf("got %q, want %q", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestInterruptedError(t *testing.T) {
+	base := errors.New("base")
+	if got := interruptedError(base, false); got != base {
+		t.Errorf("not interrupted should return the original error, got %v", got)
+	}
+	got := interruptedError(base, true)
+	if !errors.Is(got, errTUIInterrupted) || !errors.Is(got, base) {
+		t.Errorf("expected wrapped sentinel and cause, got %v", got)
+	}
+	if got := interruptedError(nil, true); !errors.Is(got, errTUIInterrupted) {
+		t.Errorf("expected sentinel for nil error, got %v", got)
+	}
+	if got := interruptedError(nil, false); got != nil {
+		t.Errorf("expected nil, got %v", got)
 	}
 }

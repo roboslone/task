@@ -1,6 +1,8 @@
 package main
 
 import (
+	"errors"
+	"fmt"
 	"path/filepath"
 
 	"github.com/go-task/task/v3"
@@ -11,9 +13,24 @@ import (
 // the executor, buffers executor diagnostics, and guarantees that the final
 // frame is rendered. Logs are written per task under logs/ and are retained;
 // the UI only reveals the path of a failed task.
-// lastRunInterrupted makes main exit with 130 for TUI runs cancelled by the
-// user or a signal, after the final frame and log have been written.
-var lastRunInterrupted bool
+// errTUIInterrupted is wrapped (with the underlying error) when a TUI run is
+// interrupted, so main can exit 130 without printing the cancellation error.
+var errTUIInterrupted = errors.New("TUI interrupted")
+
+// interruptedError tags runErr when the TUI was interrupted. The raw error is
+// just the runner's cancellation error and is not TUI-specific, so it is
+// wrapped rather than matched directly.
+func interruptedError(runErr error, interrupted bool) error {
+	if !interrupted {
+		return runErr
+	}
+	if runErr == nil {
+		return errTUIInterrupted
+	}
+	return fmt.Errorf("%w: %w", errTUIInterrupted, runErr)
+}
+
+func isTUIInterrupted(err error) bool { return errors.Is(err, errTUIInterrupted) }
 
 type tuiSession struct {
 	runner   *tui.Runner
@@ -49,12 +66,6 @@ func startTUISession(e *task.Executor, concurrency int, noColor bool) (*tuiSessi
 
 func (s *tuiSession) finish(runErr error) {
 	success := runErr == nil && !s.executor.TUIInterrupted()
-	if !success && s.executor.TUIInterrupted() {
-		lastRunInterrupted = true
-	}
 	s.runner.Finish(success, runErr, s.executor.TUIInterrupted())
 	s.runner.Stop(success)
-	// The final frame is left on screen and shows the log path for failures.
-	// Keep stderr to the task error (printed by main) so logger banners are
-	// not duplicated after the TUI exits.
 }

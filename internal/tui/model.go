@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -48,40 +49,52 @@ type taskView struct {
 }
 
 type palette struct {
-	noColor bool
-	running lipgloss.Style
-	success lipgloss.Style
-	failure lipgloss.Style
-	skipped lipgloss.Style
-	muted   lipgloss.Style
-	warn    lipgloss.Style
-	accent  lipgloss.Style
-	sel     lipgloss.Style
+	noColor   bool
+	running   lipgloss.Style
+	success   lipgloss.Style
+	failure   lipgloss.Style
+	skipped   lipgloss.Style
+	upToDate  lipgloss.Style
+	cancelled lipgloss.Style
+	muted     lipgloss.Style
+	output    lipgloss.Style
+	white     lipgloss.Style
+	warn      lipgloss.Style
+	accent    lipgloss.Style
+	sel       lipgloss.Style
 }
 
 func newPalette(noColor bool) palette {
 	if noColor {
 		return palette{
-			noColor: true,
-			running: lipgloss.NewStyle().Bold(true),
-			success: lipgloss.NewStyle(),
-			failure: lipgloss.NewStyle().Bold(true),
-			skipped: lipgloss.NewStyle(),
-			muted:   lipgloss.NewStyle(),
-			warn:    lipgloss.NewStyle().Bold(true),
-			accent:  lipgloss.NewStyle().Bold(true),
-			sel:     lipgloss.NewStyle().Bold(true),
+			noColor:   true,
+			running:   lipgloss.NewStyle().Bold(true),
+			success:   lipgloss.NewStyle(),
+			failure:   lipgloss.NewStyle().Bold(true),
+			skipped:   lipgloss.NewStyle(),
+			upToDate:  lipgloss.NewStyle(),
+			cancelled: lipgloss.NewStyle().Bold(true),
+			muted:     lipgloss.NewStyle(),
+			output:    lipgloss.NewStyle(),
+			white:     lipgloss.NewStyle(),
+			warn:      lipgloss.NewStyle().Bold(true),
+			accent:    lipgloss.NewStyle().Bold(true),
+			sel:       lipgloss.NewStyle().Bold(true),
 		}
 	}
 	return palette{
-		running: lipgloss.NewStyle().Foreground(lipgloss.Color("11")).Bold(true),
-		success: lipgloss.NewStyle().Foreground(lipgloss.Color("10")),
-		failure: lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Bold(true),
-		skipped: lipgloss.NewStyle().Foreground(lipgloss.Color("8")),
-		muted:   lipgloss.NewStyle().Foreground(lipgloss.Color("8")),
-		warn:    lipgloss.NewStyle().Foreground(lipgloss.Color("11")).Bold(true),
-		accent:  lipgloss.NewStyle().Bold(true),
-		sel:     lipgloss.NewStyle().Background(lipgloss.Color("236")),
+		running:   lipgloss.NewStyle(),
+		success:   lipgloss.NewStyle().Foreground(lipgloss.Color("12")),
+		failure:   lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Bold(true),
+		skipped:   lipgloss.NewStyle().Foreground(lipgloss.Color("8")),
+		upToDate:  lipgloss.NewStyle().Foreground(lipgloss.Color("14")),
+		cancelled: lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Bold(true),
+		muted:     lipgloss.NewStyle().Foreground(lipgloss.Color("8")),
+		output:    lipgloss.NewStyle().Foreground(lipgloss.Color("8")),
+		white:     lipgloss.NewStyle().Foreground(lipgloss.Color("15")),
+		warn:      lipgloss.NewStyle().Foreground(lipgloss.Color("11")).Bold(true),
+		accent:    lipgloss.NewStyle().Bold(true),
+		sel:       lipgloss.NewStyle().Background(lipgloss.Color("236")),
 	}
 }
 
@@ -109,6 +122,10 @@ type model struct {
 	onInterrupt func()
 	interrupted bool
 	failed      string
+
+	commands   map[string][]string
+	delims     map[string]string
+	logDisplay string
 }
 
 func newModel(concurrency int, noColor bool, logPath string) *model {
@@ -123,6 +140,22 @@ func newModel(concurrency int, noColor bool, logPath string) *model {
 		lastOut:     make(map[string]time.Time),
 		spin:        spinner.New(spinner.WithSpinner(spinner.Dot)),
 	}
+}
+
+// configure attaches the task command lines and the display log directory.
+// It is called by Runner.NewRunner; tests use it to render without a runner.
+func (m *model) configure(commands map[string][]string, delims map[string]string, logDisplay string) {
+	if commands == nil {
+		m.commands = map[string][]string{}
+	} else {
+		m.commands = commands
+	}
+	if delims == nil {
+		m.delims = map[string]string{}
+	} else {
+		m.delims = delims
+	}
+	m.logDisplay = logDisplay
 }
 
 func (m *model) Init() tea.Cmd {
@@ -414,80 +447,231 @@ func (m *model) render() string {
 	return m.renderLive()
 }
 
-// renderLive shows the task headers with the active task's output inline
-// beneath its line, buildkit-style. When the terminal is short it keeps the
-// active block and the newest headers, so the running output stays visible.
+// renderLive shows every task row and, for every running task, its command
+// line and recent output. Completed tasks stay visible; output is truncated
+// per task, never by dropping task rows.
 func (m *model) renderLive() string {
-	active := m.activeTask()
-	if m.failed != "" {
-		if f, ok := m.tasks[m.failed]; ok {
-			active = f
+	for _, budget := range []int{4, 2, 1, 0} {
+		lines := m.liveLines(budget)
+		if len(lines) <= m.height {
+			if budget < 4 && len(lines) < m.height {
+				lines = append(lines, m.pal.muted.Render("output truncated (terminal too short)"))
+			}
+			return fitLines(lines, m.width, m.height)
 		}
 	}
-	headers := make([]string, 0, len(m.order))
-	for _, name := range m.order {
-		if m.tasks[name] == active {
-			continue
-		}
-		headers = append(headers, m.listRow(m.tasks[name]))
+	base := m.liveBaseRows()
+	if len(base) <= m.height-1 {
+		return fitLines(append(base, m.pal.muted.Render("output/commands hidden (terminal too short)")), m.width, m.height)
 	}
-	if active == nil {
-		lines := append([]string{}, headers...)
-		if len(lines) > m.height {
-			lines = lines[len(lines)-m.height:]
-		}
-		return fitLines(lines, m.width, m.height)
+	if len(base) <= m.height {
+		return fitLines(base, m.width, m.height)
 	}
-	body := m.taskBody(active)
-	if len(body) == 0 {
-		body = []string{m.pal.muted.Render("waiting for output…")}
-	}
-	out := body
-	if len(out) > m.height-1 {
-		out = out[len(out)-(m.height-1):]
-	}
-	block := append([]string{m.listRow(active)}, out...)
-	room := m.height - len(block)
-	if room > len(headers) {
-		room = len(headers)
-	}
-	if room > 0 {
-		headers = headers[len(headers)-room:]
-	}
-	lines := append(append([]string{}, headers...), block...)
-	if len(lines) > m.height {
-		lines = lines[len(lines)-m.height:]
-	}
-	return fitLines(lines, m.width, m.height)
+	hidden := len(base) - (m.height - 1)
+	indicator := m.pal.muted.Render(fmt.Sprintf("+%d more above (terminal too short)", hidden))
+	tail := base[len(base)-(m.height-1):]
+	return fitLines(append([]string{indicator}, tail...), m.width, m.height)
 }
 
-// activeTask returns the running task that most recently produced output,
-// falling back to the most recently started running task.
-func (m *model) activeTask() *taskView {
-	var best *taskView
-	var bestTime time.Time
+func (m *model) liveLines(budget int) []string {
+	lines := make([]string, 0, len(m.order)*2)
 	for _, name := range m.order {
 		v := m.tasks[name]
+		lines = append(lines, m.listRow(v))
 		if v.status != statusRunning {
 			continue
 		}
-		if t := m.lastOut[name]; t.After(bestTime) {
-			best, bestTime = v, t
+		if cmd := m.commandLine(v.name); cmd != "" {
+			lines = append(lines, m.pal.muted.Render(cmd))
+		}
+		for _, line := range m.outputLines(v, budget) {
+			lines = append(lines, m.pal.output.Render(line))
 		}
 	}
-	if best != nil {
-		return best
+	return lines
+}
+
+func (m *model) liveBaseRows() []string {
+	lines := make([]string, 0, len(m.order))
+	for _, name := range m.order {
+		lines = append(lines, m.listRow(m.tasks[name]))
+	}
+	return lines
+}
+
+// finalFull renders non-failed tasks in task order followed by failed-task
+// blocks. Command lines are included when they fit; finalCompact drops the
+// non-failed command lines (never task rows) before falling back to a tail.
+func (m *model) renderFinal() string {
+	full := m.finalFull()
+	if len(full) <= m.height {
+		return fitLines(full, m.width, m.height)
+	}
+	compact := m.finalCompact()
+	if len(compact) <= m.height {
+		return fitLines(compact, m.width, m.height)
+	}
+	hidden := len(full) - (m.height - 1)
+	indicator := m.pal.muted.Render(fmt.Sprintf("+%d more above (terminal too short)", hidden))
+	tail := full[len(full)-(m.height-1):]
+	return fitLines(append([]string{indicator}, tail...), m.width, m.height)
+}
+
+func (m *model) finalFull() []string {
+	lines := make([]string, 0, len(m.order)*2)
+	for _, name := range m.order {
+		v := m.tasks[name]
+		if v.status == statusFailure {
+			continue
+		}
+		lines = append(lines, m.listRow(v))
+		lines = append(lines, m.commandLines(name)...)
 	}
 	for _, name := range m.order {
 		v := m.tasks[name]
-		if v.status == statusRunning && (best == nil || v.start.After(best.start)) {
-			best = v
+		if v.status != statusFailure {
+			continue
 		}
+		lines = append(lines, m.failureBlock(v)...)
 	}
-	return best
+	if m.interrupted {
+		lines = append(lines, m.pal.muted.Render("interrupted"))
+	}
+	return lines
 }
 
-func (m *model) taskBody(v *taskView) []string {
+func (m *model) finalCompact() []string {
+	lines := make([]string, 0, len(m.order))
+	for _, name := range m.order {
+		v := m.tasks[name]
+		if v.status == statusFailure {
+			continue
+		}
+		lines = append(lines, m.listRow(v))
+	}
+	for _, name := range m.order {
+		v := m.tasks[name]
+		if v.status != statusFailure {
+			continue
+		}
+		lines = append(lines, m.failureBlock(v)...)
+	}
+	if m.interrupted {
+		lines = append(lines, m.pal.muted.Render("interrupted"))
+	}
+	return lines
+}
+
+const finalOutputLines = 6
+
+func (m *model) failureBlock(v *taskView) []string {
+	lines := []string{m.listRow(v)}
+	if cmd := m.commandLine(v.name); cmd != "" {
+		lines = append(lines, m.pal.muted.Render(cmd))
+	}
+	if v.err != "" {
+		lines = append(lines, m.pal.white.Render("error: "+truncate(v.err, m.width)))
+	}
+	all := m.allOutputLines(v)
+	for _, line := range m.outputLines(v, finalOutputLines) {
+		lines = append(lines, m.pal.white.Render(line))
+	}
+	if len(all) > finalOutputLines {
+		if p := m.logPathFor(v.name); p != "" {
+			lines = append(lines, m.pal.white.Render("log: "+p))
+		}
+	}
+	return lines
+}
+
+func (m *model) commandLine(name string) string {
+	cmds := m.commands[name]
+	if len(cmds) == 0 {
+		return ""
+	}
+	delim := m.delims[name]
+	if delim == "" {
+		delim = "&&"
+	}
+	if len(cmds) == 1 {
+		return cmds[0]
+	}
+	return strings.Join(cmds, " "+delim+" ")
+}
+
+func (m *model) commandLines(name string) []string {
+	cmd := m.commandLine(name)
+	if cmd == "" {
+		return nil
+	}
+	return m.wrapStyled(cmd, m.width, m.pal.muted)
+}
+
+// wrapStyled wraps display text at width, indenting continuation lines by two
+// spaces. Command lines use it so arguments are never truncated with "...".
+func (m *model) wrapStyled(s string, width int, style lipgloss.Style) []string {
+	if width <= 0 {
+		return []string{style.Render(s)}
+	}
+	var lines []string
+	first := true
+	for s != "" {
+		if runewidth.StringWidth(s) <= width {
+			lines = append(lines, style.Render(s))
+			break
+		}
+		limit := width
+		if !first {
+			limit = width - 2
+		}
+		cut := -1
+		w := 0
+		for i, r := range s {
+			rw := runewidth.RuneWidth(r)
+			if w+rw > limit {
+				break
+			}
+			w += rw
+			if r == ' ' {
+				cut = i
+			}
+		}
+		if cut <= 0 {
+			w = 0
+			cut = 0
+			for i, r := range s {
+				rw := runewidth.RuneWidth(r)
+				if w+rw > limit {
+					break
+				}
+				w += rw
+				cut = i + utf8.RuneLen(r)
+			}
+		}
+		if cut <= 0 {
+			lines = append(lines, style.Render(s))
+			break
+		}
+		line := strings.TrimSpace(s[:cut])
+		if first {
+			lines = append(lines, style.Render(line))
+			first = false
+		} else {
+			lines = append(lines, style.Render("  "+line))
+		}
+		s = strings.TrimSpace(s[cut:])
+	}
+	return lines
+}
+
+func (m *model) logPathFor(task string) string {
+	if m.logDisplay == "" {
+		return ""
+	}
+	return filepath.Join(m.logDisplay, safeTaskName(task)+".log")
+}
+
+func (m *model) allOutputLines(v *taskView) []string {
 	lines := append([]string{}, v.lines...)
 	if v.partial != "" {
 		lines = append(lines, v.partial)
@@ -495,54 +679,37 @@ func (m *model) taskBody(v *taskView) []string {
 	return lines
 }
 
-// renderFinal keeps every executed task in the results, including fast ones,
-// with timings. When the terminal is too short it keeps the newest tasks and
-// the footer instead of truncating the head or hiding work behind "+N more".
-func (m *model) renderFinal() string {
-	rows := make([]string, 0, len(m.order))
-	for _, name := range m.order {
-		rows = append(rows, m.listRow(m.tasks[name]))
+func (m *model) outputLines(v *taskView, n int) []string {
+	if n <= 0 {
+		return nil
 	}
-	footer := ""
-	if !m.success {
-		if m.interrupted {
-			footer = m.pal.muted.Render("interrupted")
-		} else if m.logPath != "" {
-			footer = m.pal.muted.Render("log: " + truncate(m.logPath, m.width))
-		}
+	lines := m.allOutputLines(v)
+	if len(lines) > n {
+		lines = lines[len(lines)-n:]
 	}
-	lines := append([]string{}, rows...)
-	if footer != "" {
-		lines = append(lines, footer)
-	}
-	if len(lines) > m.height {
-		lines = lines[len(lines)-m.height:]
-	}
-	return fitLines(lines, m.width, m.height)
+	return lines
 }
 
 const indicatorWidth = 2
 
 func (m *model) listRow(v *taskView) string {
-	name := v.name
-	if v.status != statusRunning && v.status != statusFailure {
-		name = m.pal.muted.Render(name)
-	}
-	return truncate(m.indicator(v)+name+" "+m.pal.muted.Render(m.duration(v)), m.width)
+	style := m.statusStyle(v.status)
+	return truncate(m.indicator(v)+style.Render(v.name)+" "+style.Render(m.duration(v)), m.width)
 }
 
 // indicator renders a fixed-width status cell so the task name column does
 // not move as statuses change. Done/failed/running use check/cross/spinner;
 // the other states use single-width symbols, all padded to the same width.
 func (m *model) indicator(v *taskView) string {
+	if v.status == statusRunning {
+		return m.pal.accent.Render(padIndicator(m.spin.View(), indicatorWidth))
+	}
 	sym := "○"
 	switch v.status {
 	case statusSuccess:
 		sym = "✓"
 	case statusFailure:
 		sym = "✗"
-	case statusRunning:
-		sym = m.spin.View()
 	case statusUpToDate:
 		sym = "≡"
 	case statusSkipped:
@@ -591,8 +758,12 @@ func (m *model) statusStyle(s viewStatus) lipgloss.Style {
 		return m.pal.success
 	case statusFailure:
 		return m.pal.failure
-	case statusSkipped, statusUpToDate, statusCancelled:
+	case statusUpToDate:
+		return m.pal.upToDate
+	case statusSkipped:
 		return m.pal.skipped
+	case statusCancelled:
+		return m.pal.cancelled
 	default:
 		return m.pal.muted
 	}
@@ -606,13 +777,66 @@ func truncate(s string, w int) string {
 	if w <= 0 {
 		return ""
 	}
-	if runewidth.StringWidth(s) <= w {
+	if visibleWidth(s) <= w {
 		return s
 	}
 	if w == 1 {
 		return "…"
 	}
-	return runewidth.Truncate(s, w-1, "…")
+	var b strings.Builder
+	vis := 0
+	for i := 0; i < len(s); {
+		if s[i] == 0x1b {
+			// Preserve ANSI sequences so styled text keeps its color.
+			j := i + 1
+			if j < len(s) && s[j] == '[' {
+				k := j + 1
+				for k < len(s) && !(s[k] >= 0x40 && s[k] <= 0x7e) {
+					k++
+				}
+				if k < len(s) {
+					k++
+				}
+				b.WriteString(s[i:k])
+				i = k
+				continue
+			}
+			if j < len(s) && s[j] == ']' {
+				k := j + 1
+				for k < len(s) {
+					if s[k] == 0x07 {
+						k++
+						break
+					}
+					if s[k] == 0x1b && k+1 < len(s) && s[k+1] == '\\' {
+						k += 2
+						break
+					}
+					k++
+				}
+				b.WriteString(s[i:k])
+				i = k
+				continue
+			}
+			b.WriteString(s[i : i+2])
+			i += 2
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		rw := runewidth.RuneWidth(r)
+		if vis+rw > w-1 {
+			b.WriteString("…")
+			break
+		}
+		b.WriteRune(r)
+		vis += rw
+		i += size
+	}
+	return b.String()
+}
+
+func visibleWidth(s string) int {
+	return runewidth.StringWidth(stripANSI(s))
 }
 
 func fitLines(lines []string, w, h int) string {

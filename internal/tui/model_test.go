@@ -12,6 +12,14 @@ import (
 	"github.com/go-task/task/v3/internal/taskevents"
 )
 
+func newTestModel() *model {
+	m := newModel(1, false, "")
+	m.width, m.height = 100, 40
+	m.startTime = time.Now()
+	m.configure(map[string][]string{}, map[string]string{}, "logs")
+	return m
+}
+
 func TestUpToDateRender(t *testing.T) {
 	m := newModel(1, false, "")
 	m.width, m.height = 100, 30
@@ -51,15 +59,25 @@ func TestMinimalRenderSuccessHasNoLogOrChrome(t *testing.T) {
 }
 
 func TestMinimalRenderFailureShowsLog(t *testing.T) {
-	m := newModel(1, false, "")
-	m.width, m.height = 100, 20
-	m.startTime = time.Now()
-	m.apply(taskevents.Event{Kind: taskevents.TaskStart, Task: "build", Status: taskevents.StatusRunning})
-	m.apply(taskevents.Event{Kind: taskevents.TaskFailure, Task: "build", Error: "boom", EndTime: time.Now()})
-	m.apply(taskevents.Event{Kind: taskevents.RunFinished, Success: false, LogPath: "logs/build.log"})
+	m := newTestModel()
+	m.height = 100
+	now := time.Now()
+	m.apply(taskevents.Event{Kind: taskevents.TaskStart, Task: "build", Status: taskevents.StatusRunning, StartTime: now})
+	for i := 0; i < 10; i++ {
+		m.apply(taskevents.Event{Kind: taskevents.StepOutput, Task: "build", Step: "build#0", Stream: "out", Data: fmt.Sprintf("line %d\n", i)})
+	}
+	m.apply(taskevents.Event{Kind: taskevents.TaskFailure, Task: "build", Error: "boom", EndTime: now})
+	m.apply(taskevents.Event{Kind: taskevents.RunFinished, Success: false})
 	out := m.render()
-	if !strings.Contains(out, "✗") || !strings.Contains(out, "logs/build.log") {
-		t.Errorf("expected FAIL and log path in:\n%s", out)
+	plain := stripANSI(out)
+	if !strings.Contains(plain, "✗") || !strings.Contains(plain, "logs/build.log") {
+		t.Errorf("expected FAIL and truncated log path in:\n%s", out)
+	}
+	if !strings.Contains(plain, "boom") {
+		t.Errorf("expected failure error in:\n%s", out)
+	}
+	if !strings.Contains(plain, "line 9") || strings.Contains(plain, "line 0") {
+		t.Errorf("expected truncated tail output in:\n%s", out)
 	}
 	for _, unwanted := range []string{"task TUI", "0 ok", "1 ok"} {
 		if strings.Contains(out, unwanted) {
@@ -159,26 +177,30 @@ func TestLiveShowsOutputAndTiming(t *testing.T) {
 	}
 }
 
-func TestLiveShowsActiveTaskOnly(t *testing.T) {
-	m := newModel(1, false, "")
-	m.width, m.height = 100, 30
-	m.startTime = time.Now()
-	m.apply(taskevents.Event{Kind: taskevents.TaskStart, Task: "a", Status: taskevents.StatusRunning})
-	m.apply(taskevents.Event{Kind: taskevents.TaskStart, Task: "b", Status: taskevents.StatusRunning})
-	m.apply(taskevents.Event{Kind: taskevents.StepOutput, Task: "a", Step: "a#0", Stream: "out", Data: "a out\n"})
+func TestLiveShowsAllActiveOutputs(t *testing.T) {
+	m := newTestModel()
+	m.height = 30
+	now := time.Now()
+	for _, name := range []string{"a", "b", "c"} {
+		m.apply(taskevents.Event{Kind: taskevents.TaskStart, Task: name, Status: taskevents.StatusRunning, StartTime: now})
+	}
+	for _, tc := range []struct{ name, data string }{
+		{"a", "a out\n"},
+		{"b", "b out\n"},
+		{"c", "c out\n"},
+	} {
+		m.apply(taskevents.Event{Kind: taskevents.StepOutput, Task: tc.name, Step: tc.name + "#0", Stream: "out", Data: tc.data})
+	}
 	out := m.render()
+	plain := stripANSI(out)
 	t.Logf("\n%s", out)
-	if !strings.Contains(out, "a out") || strings.Contains(out, "output ·") {
-		t.Errorf("expected active task a output inline in:\n%s", out)
+	for _, want := range []string{"a", "b", "c", "a out", "b out", "c out"} {
+		if !strings.Contains(plain, want) {
+			t.Errorf("missing %q in:\n%s", want, out)
+		}
 	}
-	m.apply(taskevents.Event{Kind: taskevents.StepOutput, Task: "b", Step: "b#0", Stream: "err", Data: "b err\n"})
-	out = m.render()
-	t.Logf("\n%s", out)
-	if !strings.Contains(out, "b err") || strings.Contains(out, "output ·") {
-		t.Errorf("expected active task b output inline in:\n%s", out)
-	}
-	if strings.Contains(out, "a out") {
-		t.Errorf("expected only active task output, got combined wall:\n%s", out)
+	if strings.Contains(out, "output ·") {
+		t.Errorf("unexpected output pane in:\n%s", out)
 	}
 }
 
@@ -220,7 +242,10 @@ func TestFinalKeepsTailWhenOverflow(t *testing.T) {
 	if !strings.Contains(out, "q6") {
 		t.Errorf("last task missing from final tail:\n%s", out)
 	}
-	if strings.Contains(out, "+2 more") {
-		t.Errorf("unexpected truncation indicator in:\n%s", out)
+	if !strings.Contains(out, "terminal too short") {
+		t.Errorf("expected truncation indicator in:\n%s", out)
+	}
+	if strings.Contains(out, "q1") {
+		t.Errorf("expected head to be omitted only with an indicator in a too-short terminal:\n%s", out)
 	}
 }

@@ -104,6 +104,10 @@ type Options struct {
 	LogDisplay  string
 	Concurrency int
 	NoColor     bool
+	// TaskCommands/TaskDelims are read-only views of the Taskfile used by the
+	// renderer to show each task's steps as one delimited logical step.
+	TaskCommands map[string][]string
+	TaskDelims   map[string]string
 }
 
 // Runner is the TUI front-end and the command capture installed on the
@@ -111,9 +115,10 @@ type Options struct {
 type Runner struct {
 	opts Options
 
-	events chan taskevents.Event
-	prog   *tea.Program
-	model  *model
+	events    chan taskevents.Event
+	lifecycle chan taskevents.Event
+	prog      *tea.Program
+	model     *model
 
 	stepsMu sync.Mutex
 	steps   map[string]*stepWriter
@@ -148,19 +153,22 @@ func NewRunner(opts Options) (*Runner, error) {
 		return nil, err
 	}
 	r := &Runner{
-		opts:     opts,
-		events:   make(chan taskevents.Event, 1024),
-		taskLogs: make(map[string]*os.File),
-		steps:    make(map[string]*stepWriter),
-		exited:   make(chan struct{}),
+		opts:      opts,
+		events:    make(chan taskevents.Event, 1024),
+		lifecycle: make(chan taskevents.Event, 1024),
+		taskLogs:  make(map[string]*os.File),
+		steps:     make(map[string]*stepWriter),
+		exited:    make(chan struct{}),
 	}
 	r.model = newModel(opts.Concurrency, opts.NoColor, "")
 	r.model.dropped = &r.dropped
+	r.model.configure(opts.TaskCommands, opts.TaskDelims, opts.LogDisplay)
 	r.prog = tea.NewProgram(r.model,
 		tea.WithInput(os.Stdin),
 		tea.WithOutput(os.Stdout),
 	)
 	go r.pump()
+	go r.pumpLifecycle()
 	return r, nil
 }
 
@@ -373,6 +381,22 @@ func (r *Runner) Emit(ev taskevents.Event) {
 	case taskevents.TaskUpToDate:
 		r.removeTaskLog(ev.Task)
 	}
+	// Lifecycle events must never be dropped: a missing task.success would
+	// hide the task from the final report. High-volume step output can be
+	// coalesced/dropped; the per-task log remains the source of truth.
+	switch ev.Kind {
+	case taskevents.TaskStart, taskevents.TaskSuccess, taskevents.TaskFailure,
+		taskevents.TaskSkipped, taskevents.TaskUpToDate, taskevents.TaskCancelled,
+		taskevents.RunStarted, taskevents.RunFinished, taskevents.StepExit:
+		if r.lifecycle != nil {
+			r.lifecycle <- ev
+			return
+		}
+		if r.prog != nil {
+			r.prog.Send(ev)
+		}
+		return
+	}
 	select {
 	case r.events <- ev:
 	default:
@@ -512,6 +536,17 @@ func (r *Runner) pump() {
 			timer.Reset(66 * time.Millisecond)
 		case <-timer.C:
 			flush()
+		}
+	}
+}
+
+// pumpLifecycle forwards task lifecycle events independently of the coalesced
+// output pump. The output channel is allowed to drop under load, but a missing
+// TaskStart/TaskSuccess would hide a task from the final report.
+func (r *Runner) pumpLifecycle() {
+	for ev := range r.lifecycle {
+		if r.prog != nil {
+			r.prog.Send(ev)
 		}
 	}
 }

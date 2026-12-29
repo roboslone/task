@@ -4,8 +4,11 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strconv"
+	"strings"
+	"syscall"
 
 	"github.com/spf13/pflag"
 
@@ -17,6 +20,7 @@ import (
 	"github.com/go-task/task/v3/internal/filepathext"
 	"github.com/go-task/task/v3/internal/flags"
 	"github.com/go-task/task/v3/internal/logger"
+	"github.com/go-task/task/v3/internal/term"
 	"github.com/go-task/task/v3/internal/version"
 	"github.com/go-task/task/v3/taskfile/ast"
 )
@@ -196,15 +200,95 @@ func run() error {
 	specialVars.Set("CLI_OFFLINE", ast.Var{Value: flags.Offline})
 	specialVars.Set("CLI_ASSUME_YES", ast.Var{Value: flags.AssumeYes})
 	e.Taskfile.Vars.ReverseMerge(specialVars, nil)
-	if !flags.Watch {
-		e.InterceptInterruptSignals()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// The TUI is opt-in and only for interactive terminals. An explicit --ui rich
+	// without a TTY is an error; an implicit config request falls back to
+	// normal output. --ui plain forces normal output.
+	ui, err := resolveRenderUI(flags.UI, e.Taskfile.Render, os.Getenv("TASK_RENDER"))
+	if err != nil {
+		return err
+	}
+	tuiEnabled := false
+	if ui == "rich" && !flags.Dry && !flags.Summary && !flags.Status && !listOptions.ShouldListTasks() {
+		tuiEnabled = true
+		if !term.IsTerminal() {
+			if flags.UI != nil {
+				return fmt.Errorf("task: --ui rich requires an interactive terminal (stdin and stdout must be TTYs)")
+			}
+			tuiEnabled = false
+		} else if e.CanPrompt() {
+			fmt.Fprintf(os.Stderr, "task: interactive prompts are active; using normal output instead of the TUI\n")
+			tuiEnabled = false
+		} else if interactive := e.InteractiveTasks(calls); len(interactive) > 0 {
+			fmt.Fprintf(os.Stderr, "task: interactive task(s) %s found; using normal output instead of the TUI\n", strings.Join(interactive, ", "))
+			tuiEnabled = false
+		}
 	}
 
-	ctx := context.Background()
+	var session *tuiSession
+	var runErr error
+	if tuiEnabled {
+		session, err = startTUISession(e, e.Concurrency, !flags.Color)
+		if err != nil {
+			return err
+		}
+		// finish needs the original run error.
+		defer func() { session.finish(runErr) }()
+		interrupts := task.NewInterruptWatcher(e.Logger)
+		session.runner.SetInterruptHandler(func() {
+			if interrupts.Notify(os.Interrupt) {
+				session.runner.Quit()
+				os.Exit(1)
+			}
+		})
+
+		// Mirror plain mode: the first interrupts are reported and do not stop
+		// the run; the third forces shutdown. Ctrl-C arrives as a key event;
+		// SIGTERM/SIGHUP/SIGINT from outside use the same counter.
+		sigCh := make(chan os.Signal, 1)
+		signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGINT)
+		go func() {
+			for sig := range sigCh {
+				if interrupts.Notify(sig) {
+					session.runner.Quit()
+					os.Exit(1)
+				}
+			}
+		}()
+	} else if !flags.Watch {
+		e.InterceptInterruptSignals()
+	}
 
 	if flags.Status {
 		return e.Status(ctx, calls...)
 	}
 
-	return e.Run(ctx, calls...)
+	runErr = e.Run(ctx, calls...)
+	return runErr
+}
+
+// resolveRenderUI decides the renderer. A nil --ui means it was not set, so
+// TASK_RENDER wins over the Taskfile render setting; if neither asks for rich,
+// the fallback is plain. An explicit --ui wins over both.
+func resolveRenderUI(cliUI *string, taskfileRender, envRender string) (string, error) {
+	if cliUI == nil {
+		render := envRender
+		if render == "" {
+			render = taskfileRender
+		}
+		if render == "tui" {
+			return "rich", nil
+		}
+		return "plain", nil
+	}
+	switch *cliUI {
+	case "plain":
+		return "plain", nil
+	case "rich":
+		return "rich", nil
+	default:
+		return "", fmt.Errorf("task: --ui must be plain or rich (got %q)", *cliUI)
+	}
 }

@@ -294,6 +294,28 @@ task build --color=false
 NO_COLOR=1 task build
 ```
 
+### Terminal UI
+
+#### `--ui`
+
+Select the output renderer: `plain` (default) or `rich` (live TUI). `rich`
+requires an interactive terminal. `--ui rich` overrides `render: tui` /
+`TASK_RENDER=tui`; `--ui plain` forces normal output even if they request the
+TUI. The TUI is ignored for `--list`, `--list-all`, `--json`, `--status`,
+`--summary`, and `--dry`.
+
+```bash
+task build --ui rich   # live TUI
+task build --ui plain  # normal output
+```
+
+Without `--ui`, `TASK_RENDER` wins over the Taskfile's `render` setting; if
+neither requests rich, the fallback is plain.
+
+Logs are written one file per task under `logs/<task>.log`. On failure the
+final report and stderr show the log path for the failed task; successful runs
+do not print a log path.
+
 ### Task Information
 
 #### `--status`

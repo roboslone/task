@@ -92,6 +92,7 @@ var (
 	Interactive         bool
 	TempDir             string
 	Coreutils           string
+	UI                  *string
 )
 
 func init() {
@@ -150,6 +151,8 @@ func init() {
 	pflag.BoolVar(&DisableFuzzy, "disable-fuzzy", getConfig(config, "DISABLE_FUZZY", func() *bool { return config.DisableFuzzy }, false), "Disables fuzzy matching for task names.")
 	pflag.BoolVarP(&AssumeYes, "yes", "y", getConfig(config, "ASSUME_YES", func() *bool { return nil }, false), "Assume \"yes\" as answer to all prompts.")
 	pflag.BoolVar(&Interactive, "interactive", getConfig(config, "INTERACTIVE", func() *bool { return config.Interactive }, false), "Prompt for missing required variables.")
+	var ui string
+	pflag.StringVar(&ui, "ui", "", "Output renderer: plain|rich. When unset, TASK_RENDER wins over the Taskfile render setting, and the fallback is plain. rich requires an interactive terminal. Ignored for --list/--list-all/--json/--status/--summary/--dry.")
 	pflag.BoolVarP(&Parallel, "parallel", "p", false, "Executes tasks provided on command line in parallel.")
 	pflag.BoolVarP(&Dry, "dry", "n", getConfig(config, "DRY", func() *bool { return nil }, false), "Compiles and prints tasks in the order that they would be run, without executing them.")
 	pflag.BoolVar(&Summary, "summary", false, "Show summary about a task.")
@@ -199,6 +202,9 @@ func init() {
 	}
 
 	pflag.Parse()
+	if pflag.Lookup("ui").Changed {
+		UI = &ui
+	}
 
 	// Auto-detect color based on environment when not explicitly configured
 	// Priority: CLI flag > TASK_COLOR env > taskrc config > NO_COLOR > FORCE_COLOR/CI > default

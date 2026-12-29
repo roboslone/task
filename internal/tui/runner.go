@@ -50,10 +50,9 @@ func (w *stepWriter) Write(p []byte) (int, error) {
 		complete.WriteByte('\n')
 	}
 
-	// Emit whatever we have, including a partial line, so live output is not
-	// delayed until the next newline. The model keeps the trailing fragment
-	// until the newline arrives.
-	if data := complete.String() + string(w.pending); data != "" {
+	// Emit complete lines now; the final partial line is emitted by flush so it
+	// is not emitted twice (which used to concatenate duplicate lines).
+	if data := complete.String(); data != "" {
 		w.r.emitStepOutput(w.task, w.step, w.stream, data)
 	}
 
@@ -111,10 +110,9 @@ type Options struct {
 type Runner struct {
 	opts Options
 
-	events    chan taskevents.Event
-	lifecycle chan taskevents.Event
-	prog      *tea.Program
-	model     *model
+	events chan taskevents.Event
+	prog   *tea.Program
+	model  *model
 
 	stepsMu sync.Mutex
 	steps   map[string]*stepWriter
@@ -149,12 +147,11 @@ func NewRunner(opts Options) (*Runner, error) {
 		return nil, err
 	}
 	r := &Runner{
-		opts:      opts,
-		events:    make(chan taskevents.Event, 1024),
-		lifecycle: make(chan taskevents.Event, 1024),
-		taskLogs:  make(map[string]*os.File),
-		steps:     make(map[string]*stepWriter),
-		exited:    make(chan struct{}),
+		opts:     opts,
+		events:   make(chan taskevents.Event, 1024),
+		taskLogs: make(map[string]*os.File),
+		steps:    make(map[string]*stepWriter),
+		exited:   make(chan struct{}),
 	}
 	r.model = newModel(opts.Concurrency, opts.NoColor, "")
 	r.model.dropped = &r.dropped
@@ -163,8 +160,7 @@ func NewRunner(opts Options) (*Runner, error) {
 		tea.WithInput(os.Stdin),
 		tea.WithOutput(os.Stdout),
 	)
-	go r.pump()
-	go r.pumpLifecycle()
+	go r.applier()
 	return r, nil
 }
 
@@ -377,22 +373,10 @@ func (r *Runner) Emit(ev taskevents.Event) {
 	case taskevents.TaskUpToDate:
 		r.removeTaskLog(ev.Task)
 	}
-	// Lifecycle events must never be dropped: a missing task.success would
-	// hide the task from the final report. High-volume step output can be
-	// coalesced/dropped; the per-task log remains the source of truth.
-	switch ev.Kind {
-	case taskevents.TaskStart, taskevents.TaskSuccess, taskevents.TaskFailure,
-		taskevents.TaskSkipped, taskevents.TaskUpToDate, taskevents.TaskCancelled,
-		taskevents.RunStarted, taskevents.RunFinished, taskevents.StepExit:
-		if r.lifecycle != nil {
-			r.lifecycle <- ev
-			return
-		}
-		if r.prog != nil {
-			r.prog.Send(ev)
-		}
-		return
-	}
+	// All events (including lifecycle) go through the single applier goroutine,
+	// which applies them in order to the model and renders from that state.
+	// The program never receives raw events, so a full output queue cannot
+	// delay or drop a task's lifecycle/final state.
 	select {
 	case r.events <- ev:
 	default:
@@ -495,21 +479,27 @@ func stepStatus(err error) taskevents.Status {
 	return taskevents.StatusFailure
 }
 
-// pump coalesces events into ~15 fps frames. Final events are sent immediately
-// so the final frame is not delayed by the throttle.
-func (r *Runner) pump() {
-	batch := make([]taskevents.Event, 0, 128)
-	timer := time.NewTimer(time.Duration(0))
-	timer.Stop()
-
+// applier is the single goroutine that applies task events to the model.
+// The Bubble Tea program only receives refresh/quit/tick messages, never raw
+// events, so a full render queue cannot delay or drop lifecycle/final state.
+func (r *Runner) applier() {
+	var cmds []tea.Cmd
 	flush := func() {
-		if len(batch) == 0 {
+		if r.prog == nil {
+			cmds = cmds[:0]
 			return
 		}
-		r.prog.Send(batchMsg{evs: batch})
-		batch = batch[:0]
+		for _, cmd := range cmds {
+			if msg := cmd(); msg != nil {
+				r.prog.Send(msg)
+			}
+		}
+		cmds = cmds[:0]
+		r.prog.Send(refreshMsg{})
 	}
 
+	timer := time.NewTimer(66 * time.Millisecond)
+	timer.Stop()
 	for {
 		select {
 		case ev, ok := <-r.events:
@@ -517,12 +507,16 @@ func (r *Runner) pump() {
 				flush()
 				return
 			}
-			if ev.Kind == taskevents.RunStarted || ev.Kind == taskevents.RunFinished || ev.Kind == taskevents.StepExit {
-				flush()
-				r.prog.Send(ev)
-				continue
+			if cmd := r.model.apply(ev); cmd != nil {
+				cmds = append(cmds, cmd)
 			}
-			batch = append(batch, ev)
+			if ev.Kind == taskevents.RunFinished {
+				flush()
+				if r.prog != nil {
+					r.prog.Send(tea.Tick(200*time.Millisecond, func(time.Time) tea.Msg { return quitMsg{} }))
+				}
+				return
+			}
 			if !timer.Stop() {
 				select {
 				case <-timer.C:
@@ -532,17 +526,6 @@ func (r *Runner) pump() {
 			timer.Reset(66 * time.Millisecond)
 		case <-timer.C:
 			flush()
-		}
-	}
-}
-
-// pumpLifecycle forwards task lifecycle events independently of the coalesced
-// output pump. The output channel is allowed to drop under load, but a missing
-// TaskStart/TaskSuccess would hide a task from the final report.
-func (r *Runner) pumpLifecycle() {
-	for ev := range r.lifecycle {
-		if r.prog != nil {
-			r.prog.Send(ev)
 		}
 	}
 }

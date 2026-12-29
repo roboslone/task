@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -99,6 +100,8 @@ func newPalette(noColor bool) palette {
 }
 
 type model struct {
+	mu sync.Mutex
+
 	tasks         map[string]*taskView
 	order         []string
 	width, height int
@@ -154,11 +157,13 @@ func spinnerTick(m spinner.Model) tea.Cmd {
 	return func() tea.Msg { return m.Tick() }
 }
 
-type batchMsg struct{ evs []taskevents.Event }
 type fallbackMsg struct{}
+type refreshMsg struct{}
 type quitMsg struct{}
 
 func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		if msg.Width > 0 {
@@ -168,28 +173,8 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.height = msg.Height
 		}
 		return m, nil
-	case batchMsg:
-		var cmds []tea.Cmd
-		for _, ev := range msg.evs {
-			if cmd := m.apply(ev); cmd != nil {
-				cmds = append(cmds, cmd)
-			}
-		}
-		if len(cmds) == 0 {
-			return m, nil
-		}
-		return m, tea.Batch(cmds...)
-	case taskevents.Event:
-		cmd := m.apply(msg)
-		if msg.Kind == taskevents.RunFinished {
-			if cmd == nil {
-				return m, tea.Tick(200*time.Millisecond, func(time.Time) tea.Msg { return quitMsg{} })
-			}
-			return m, tea.Batch(cmd, tea.Tick(200*time.Millisecond, func(time.Time) tea.Msg { return quitMsg{} }))
-		}
-		return m, cmd
-	case fallbackMsg:
-		return m, tea.Quit
+	case refreshMsg:
+		return m, nil
 	case stopwatch.TickMsg:
 		var cmds []tea.Cmd
 		for _, v := range m.tasks {
@@ -235,6 +220,8 @@ func (m *model) updateKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m *model) apply(ev taskevents.Event) tea.Cmd {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	switch ev.Kind {
 	case taskevents.RunStarted:
 		m.tasks = make(map[string]*taskView)
@@ -426,6 +413,8 @@ func (m *model) View() tea.View {
 }
 
 func (m *model) render() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if m.width <= 0 || m.height <= 0 {
 		return ""
 	}
@@ -491,10 +480,46 @@ func (m *model) renderFinal() string {
 	if len(full) <= m.height {
 		return fitLines(full, m.width, m.height)
 	}
-	hidden := len(full) - (m.height - 1)
-	indicator := m.pal.muted.Render(fmt.Sprintf("+%d more above (terminal too short)", hidden))
-	tail := full[len(full)-(m.height-1):]
-	return fitLines(append([]string{indicator}, tail...), m.width, m.height)
+	return fitLines(m.finalShort(), m.width, m.height)
+}
+
+// finalShort keeps every failure block and fills the remaining rows with
+// successful task rows. On a short terminal the failures must not be pushed
+// out of view by later successes; hidden successes are summarized instead.
+func (m *model) finalShort() []string {
+	var failures, ok []*taskView
+	for _, name := range m.order {
+		v := m.tasks[name]
+		if v.status == statusFailure {
+			failures = append(failures, v)
+		} else {
+			ok = append(ok, v)
+		}
+	}
+	lines := make([]string, 0, len(failures)*8+len(ok))
+	for _, v := range failures {
+		lines = append(lines, m.failureBlock(v)...)
+	}
+	// Fill the remaining rows with the most recent successful tasks and
+	// summarize the older ones, so the tail stays visible on a short terminal.
+	remaining := m.height - 1 - len(lines)
+	if remaining < 0 {
+		remaining = 0
+	}
+	start := len(ok) - remaining
+	if start < 0 {
+		start = 0
+	}
+	for _, v := range ok[start:] {
+		lines = append(lines, m.listRow(v))
+	}
+	if start > 0 {
+		lines = append(lines, m.pal.muted.Render(fmt.Sprintf("+%d more tasks above (terminal too short)", start)))
+	}
+	if m.interrupted {
+		lines = append(lines, m.pal.muted.Render("interrupted"))
+	}
+	return lines
 }
 
 func (m *model) finalFull() []string {

@@ -88,6 +88,41 @@ func TestFinalFailureBlocksUnderSuccessfulTasks(t *testing.T) {
 	}
 }
 
+func TestFinalShortKeepsAllFailures(t *testing.T) {
+	m := newTestModel()
+	m.height = 20
+	now := time.Now()
+	m.configure("logs")
+	for i := 1; i <= 12; i++ {
+		name := fmt.Sprintf("ok%d", i)
+		m.apply(taskevents.Event{Kind: taskevents.TaskStart, Task: name, Status: taskevents.StatusRunning, StartTime: now.Add(-time.Duration(i) * time.Second)})
+		m.apply(taskevents.Event{Kind: taskevents.TaskSuccess, Task: name, EndTime: now})
+	}
+	for _, tc := range []struct{ name, err string }{{"bad-1", "first failure"}, {"bad-2", "second failure"}} {
+		m.apply(taskevents.Event{Kind: taskevents.TaskStart, Task: tc.name, Status: taskevents.StatusRunning, StartTime: now})
+		for j := 0; j < 5; j++ {
+			m.apply(taskevents.Event{Kind: taskevents.StepOutput, Task: tc.name, Step: tc.name + "#0", Stream: "out", Data: fmt.Sprintf("%s %d\n", tc.name, j)})
+		}
+		m.apply(taskevents.Event{Kind: taskevents.TaskFailure, Task: tc.name, Error: tc.err, EndTime: now})
+	}
+	m.apply(taskevents.Event{Kind: taskevents.RunFinished, Success: false})
+
+	out := m.render()
+	plain := stripANSI(out)
+	t.Logf("\n%s", out)
+	for _, name := range []string{"bad-1", "bad-2"} {
+		if !strings.Contains(plain, "✗ "+name) {
+			t.Errorf("failure %q missing from short final:\n%s", name, out)
+		}
+	}
+	if !strings.Contains(plain, "more tasks above") {
+		t.Errorf("expected hidden-success indicator in:\n%s", out)
+	}
+	if !strings.Contains(plain, "ok12") {
+		t.Errorf("expected newest successful task in tail:\n%s", out)
+	}
+}
+
 func TestFinalMultipleFailureBlocks(t *testing.T) {
 	m := newTestModel()
 	m.height = 100

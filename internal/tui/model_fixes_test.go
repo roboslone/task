@@ -75,20 +75,20 @@ func TestFinalFailureBlocksUnderSuccessfulTasks(t *testing.T) {
 	if okIdx < 0 || failIdx < 0 || okIdx > failIdx {
 		t.Errorf("failed block should follow successful tasks:\n%s", out)
 	}
-	for _, want := range []string{"boom", "line 9", "logs/build.log"} {
+	for _, want := range []string{"boom", "line 0", "line 9"} {
 		if !strings.Contains(plain, want) {
 			t.Errorf("missing %q in final failure block:\n%s", want, out)
 		}
 	}
+	if strings.Contains(plain, "logs/build.log") {
+		t.Errorf("expected full in-memory output, not a log path:\n%s", out)
+	}
 	if strings.Contains(plain, "echo building") {
 		t.Errorf("task command should not be rendered in final:\n%s", out)
 	}
-	if strings.Contains(plain, "line 0\n") {
-		t.Errorf("expected truncated failure output, got line 0:\n%s", out)
-	}
 }
 
-func TestFinalShortKeepsAllFailures(t *testing.T) {
+func TestFinalNeverSummarizesOnShortTerminal(t *testing.T) {
 	m := newTestModel()
 	m.height = 20
 	now := time.Now()
@@ -110,16 +110,17 @@ func TestFinalShortKeepsAllFailures(t *testing.T) {
 	out := m.render()
 	plain := stripANSI(out)
 	t.Logf("\n%s", out)
-	for _, name := range []string{"bad-1", "bad-2"} {
-		if !strings.Contains(plain, "✗ "+name) {
-			t.Errorf("failure %q missing from short final:\n%s", name, out)
+	names := []string{"bad-1", "bad-2"}
+	for i := 1; i <= 12; i++ {
+		names = append(names, fmt.Sprintf("ok%d", i))
+	}
+	for _, name := range names {
+		if !strings.Contains(plain, name) {
+			t.Errorf("task %q missing from short final (must not summarize):\n%s", name, out)
 		}
 	}
-	if !strings.Contains(plain, "more tasks above") {
-		t.Errorf("expected hidden-success indicator in:\n%s", out)
-	}
-	if !strings.Contains(plain, "ok12") {
-		t.Errorf("expected newest successful task in tail:\n%s", out)
+	if strings.Contains(plain, "more tasks above") {
+		t.Errorf("final must not summarize hidden tasks:\n%s", out)
 	}
 }
 
@@ -153,7 +154,7 @@ func TestFinalMultipleFailureBlocks(t *testing.T) {
 	if okIdx < 0 || firstIdx < 0 || secondIdx < 0 || okIdx > firstIdx || firstIdx > secondIdx {
 		t.Errorf("failed blocks should follow successful tasks in internal order:\n%s", out)
 	}
-	for _, want := range []string{"first failure", "second failure", "logs/fail-1.log", "logs/fail-2.log", "fail-1 9", "fail-2 9"} {
+	for _, want := range []string{"first failure", "second failure", "fail-1 9", "fail-2 9"} {
 		if !strings.Contains(plain, want) {
 			t.Errorf("missing %q in multiple failure blocks:\n%s", want, out)
 		}
@@ -346,8 +347,8 @@ func TestLiveFailedTaskShowsRedOutputWhileRunning(t *testing.T) {
 	if strings.Contains(final, m.pal.output.Render("bad line 9")) {
 		t.Errorf("failed task output should not be gray in final view:\n%s", final)
 	}
-	if !strings.Contains(plainFinal, "logs/bad.log") {
-		t.Errorf("expected log path for truncated failed output in:\n%s", final)
+	if !strings.Contains(plainFinal, "bad line 0") || !strings.Contains(plainFinal, "bad line 9") {
+		t.Errorf("expected full failure output in final view:\n%s", final)
 	}
 }
 

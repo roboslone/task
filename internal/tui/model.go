@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -42,11 +43,12 @@ type taskView struct {
 	exitCode int
 	err      string
 
-	lines    []string
-	partial  string
-	lastLine string
-	warnings []string
-	clk      stopwatch.Model
+	lines           []string
+	partial         string
+	lastLine        string
+	warnings        []string
+	outputTruncated bool
+	clk             stopwatch.Model
 }
 
 type palette struct {
@@ -159,7 +161,6 @@ func spinnerTick(m spinner.Model) tea.Cmd {
 
 type fallbackMsg struct{}
 type refreshMsg struct{}
-type quitMsg struct{}
 
 func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	m.mu.Lock()
@@ -195,8 +196,6 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		var cmd tea.Cmd
 		m.spin, cmd = m.spin.Update(msg)
 		return m, cmd
-	case quitMsg:
-		return m, tea.Quit
 	case tea.KeyPressMsg:
 		return m.updateKey(msg)
 	}
@@ -355,9 +354,14 @@ func (v *taskView) appendOutput(data string) {
 }
 
 func (v *taskView) addLine(raw string) {
-	line := truncate(stripANSI(raw), maxTaskLine)
+	stripped := stripANSI(raw)
+	if visibleWidth(stripped) > maxTaskLine {
+		v.outputTruncated = true
+	}
+	line := truncate(stripped, maxTaskLine)
 	if len(v.lines) >= maxTaskLines {
 		// Keep the tail; the log is the source of truth.
+		v.outputTruncated = true
 		n := max(0, len(v.lines)-(maxTaskLines-1))
 		v.lines = append(v.lines[:0], v.lines[n:]...)
 	}
@@ -473,59 +477,22 @@ func (m *model) liveBaseRows() []string {
 	return lines
 }
 
-// finalFull renders non-failed tasks in task order followed by failed-task
-// blocks. There are no command/delimiter lines; task names identify tasks.
+// renderFinal renders the complete final frame: every task in internal order,
+// followed by failure blocks. It never summarizes or drops tasks because the
+// terminal is short. The plain report printed after the TUI exits is
+// finalReport; it also includes output beyond the in-memory cap by reading the
+// per-task logs.
 func (m *model) renderFinal() string {
-	full := m.finalFull()
-	if len(full) < m.height {
-		return fitLines(full, m.width, m.height)
-	}
-	return fitLines(m.finalShort(), m.width, m.height)
-}
-
-// finalShort keeps every failure block and fills the remaining rows with
-// successful task rows. On a short terminal the failures must not be pushed
-// out of view by later successes; hidden successes are summarized instead.
-func (m *model) finalShort() []string {
-	var failures, ok []*taskView
-	for _, name := range m.order {
-		v := m.tasks[name]
-		if v.status == statusFailure {
-			failures = append(failures, v)
-		} else {
-			ok = append(ok, v)
-		}
-	}
-	lines := make([]string, 0, len(failures)*8+len(ok))
-	for _, v := range failures {
-		lines = append(lines, m.failureBlock(v)...)
-	}
-	// Fill the remaining rows with the most recent successful tasks and
-	// summarize the older ones, so the tail stays visible on a short terminal.
-	remaining := m.height - 1 - len(lines)
-	if remaining < 0 {
-		remaining = 0
-	}
-	start := len(ok) - remaining
-	if start < 0 {
-		start = 0
-	}
-	for _, v := range ok[start:] {
-		lines = append(lines, m.listRow(v))
-	}
-	if start > 0 {
-		lines = append(lines, m.pal.muted.Render(fmt.Sprintf("+%d more tasks above (terminal too short)", start)))
-	}
-	if m.interrupted {
-		lines = append(lines, m.pal.muted.Render("interrupted"))
-	}
-	return lines
+	return strings.Join(m.finalFull(), "\n")
 }
 
 func (m *model) finalFull() []string {
 	lines := make([]string, 0, len(m.order)*2)
 	for _, name := range m.order {
 		v := m.tasks[name]
+		if v == nil {
+			continue
+		}
 		if v.status == statusFailure {
 			continue
 		}
@@ -533,7 +500,7 @@ func (m *model) finalFull() []string {
 	}
 	for _, name := range m.order {
 		v := m.tasks[name]
-		if v.status != statusFailure {
+		if v == nil || v.status != statusFailure {
 			continue
 		}
 		lines = append(lines, m.failureBlock(v)...)
@@ -544,23 +511,100 @@ func (m *model) finalFull() []string {
 	return lines
 }
 
-const finalOutputLines = 6
-
 func (m *model) failureBlock(v *taskView) []string {
 	lines := []string{m.listRow(v)}
 	if v.err != "" {
 		lines = append(lines, m.pal.white.Render("error: "+truncate(v.err, m.width)))
 	}
-	all := m.allOutputLines(v)
-	for _, line := range m.outputLines(v, finalOutputLines) {
+	for _, line := range m.allOutputLines(v) {
 		lines = append(lines, m.pal.white.Render(line))
 	}
-	if len(all) > finalOutputLines {
+	if v.outputTruncated {
+		// The in-memory tail is capped; the log holds the rest.
 		if p := m.logPathFor(v.name); p != "" {
 			lines = append(lines, m.pal.white.Render("log: "+p))
 		}
 	}
 	return lines
+}
+
+// finalReport returns the complete final screen as plain text. Unlike the
+// renderer it never truncates or summarizes: every task is listed in internal
+// order and every failure block includes the task's full output from its log
+// (or the in-memory tail when the log is unavailable).
+func (m *model) finalReport(logDir string) string {
+	var b strings.Builder
+	failures := make([]*taskView, 0)
+	for _, name := range m.order {
+		v := m.tasks[name]
+		if v == nil {
+			continue
+		}
+		if v.status == statusFailure {
+			failures = append(failures, v)
+			continue
+		}
+		fmt.Fprintf(&b, "%s\n", m.plainRow(v))
+	}
+	for _, v := range failures {
+		fmt.Fprintf(&b, "%s\n", m.plainRow(v))
+		if v.err != "" {
+			fmt.Fprintf(&b, "error: %s\n", v.err)
+		}
+		lines, ok := m.logOutputLines(v, logDir)
+		if !ok {
+			lines = m.allOutputLines(v)
+			if p := m.logPathFor(v.name); p != "" {
+				fmt.Fprintf(&b, "log: %s\n", p)
+			}
+		}
+		for _, line := range lines {
+			fmt.Fprintf(&b, "%s\n", line)
+		}
+	}
+	if m.interrupted {
+		fmt.Fprintln(&b, "interrupted")
+	}
+	return b.String()
+}
+
+// plainRow is the uncolored form of a task row.
+func (m *model) plainRow(v *taskView) string {
+	return stripANSI(m.indicator(v)) + v.name + " " + m.duration(v)
+}
+
+// logOutputLines returns the full task log, or ok=false when the log is
+// unavailable so the caller can fall back to the in-memory output.
+func (m *model) logOutputLines(v *taskView, logDir string) ([]string, bool) {
+	if logDir == "" {
+		return nil, false
+	}
+	data, err := os.ReadFile(filepath.Join(logDir, safeTaskName(v.name)+".log"))
+	if err != nil {
+		return nil, false
+	}
+	return parseTaskLog(string(data)), true
+}
+
+// parseTaskLog strips the per-task log header and [out]/[err] stream
+// prefixes, leaving the task's own output.
+func parseTaskLog(data string) []string {
+	data = strings.ReplaceAll(data, "\r\n", "\n")
+	lines := strings.Split(data, "\n")
+	if n := len(lines); n > 0 && lines[n-1] == "" {
+		lines = lines[:n-1]
+	}
+	if len(lines) > 0 && strings.HasPrefix(lines[0], "# task ") {
+		lines = lines[1:]
+	}
+	out := make([]string, 0, len(lines))
+	for _, line := range lines {
+		line = strings.TrimSuffix(line, "\r")
+		line = strings.TrimPrefix(line, "[out] ")
+		line = strings.TrimPrefix(line, "[err] ")
+		out = append(out, line)
+	}
+	return out
 }
 
 func (m *model) logPathFor(task string) string {

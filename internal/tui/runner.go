@@ -126,6 +126,11 @@ type Runner struct {
 	exited    chan struct{}
 	exitedOne sync.Once
 
+	finalMu   sync.Mutex
+	finalized chan struct{}
+	finalText string
+	finalDone bool
+
 	stateMu  sync.Mutex
 	failed   string
 	lastTask string
@@ -147,11 +152,12 @@ func NewRunner(opts Options) (*Runner, error) {
 		return nil, err
 	}
 	r := &Runner{
-		opts:     opts,
-		events:   make(chan taskevents.Event, 1024),
-		taskLogs: make(map[string]*os.File),
-		steps:    make(map[string]*stepWriter),
-		exited:   make(chan struct{}),
+		opts:      opts,
+		events:    make(chan taskevents.Event, 1024),
+		taskLogs:  make(map[string]*os.File),
+		steps:     make(map[string]*stepWriter),
+		exited:    make(chan struct{}),
+		finalized: make(chan struct{}),
 	}
 	r.model = newModel(opts.Concurrency, opts.NoColor, "")
 	r.model.dropped = &r.dropped
@@ -199,14 +205,50 @@ func (r *Runner) Fallback() error {
 	return nil
 }
 
-// Stop quits the UI and closes the per-task log files. Logs are retained
-// for every task; the UI only reveals the path of a failed task.
+// finalize builds the plain report and closes the channel Stop waits on.
+// It runs once per run; RunStarted resets it for watch reruns.
+func (r *Runner) finalize() {
+	r.finalMu.Lock()
+	defer r.finalMu.Unlock()
+	if r.finalDone {
+		return
+	}
+	r.finalDone = true
+	r.finalText = r.model.finalReport(r.opts.LogDir)
+	close(r.finalized)
+}
+
+func (r *Runner) resetFinal() {
+	r.finalMu.Lock()
+	defer r.finalMu.Unlock()
+	r.finalText = ""
+	r.finalDone = false
+	r.finalized = make(chan struct{})
+}
+
+// Stop quits the UI, closes the per-task log files, and prints the complete
+// plain final report. The report is built by finalize from the RunFinished
+// event; the terminal is cleared first so the report is the last thing on
+// screen. The terminal scrolls when the report is taller than the screen:
+// nothing is summarized or dropped.
 func (r *Runner) Stop(success bool) {
-	// The model quits itself shortly after RunFinished so the final frame is
-	// rendered first. Only force-quit if that did not happen in time.
+	r.finalMu.Lock()
+	finalized := r.finalized
+	r.finalMu.Unlock()
+
+	select {
+	case <-finalized:
+	case <-time.After(2 * time.Second):
+	}
+	// Re-read after the run finished: Stop can grab the fields before the
+	// applier builds the report, and the channel close is the signal that
+	// the report is complete.
+	r.finalMu.Lock()
+	finalText := r.finalText
+	r.finalMu.Unlock()
 	select {
 	case <-r.exited:
-	case <-time.After(250 * time.Millisecond):
+	case <-time.After(2 * time.Second):
 		r.prog.Quit()
 		select {
 		case <-r.exited:
@@ -222,6 +264,11 @@ func (r *Runner) Stop(success bool) {
 		delete(r.taskLogs, task)
 	}
 	r.logsMu.Unlock()
+
+	if finalText != "" {
+		fmt.Print("\x1b[2J\x1b[H")
+		fmt.Print(finalText)
+	}
 }
 
 // Write implements io.Writer for executor diagnostics (logger output). It is
@@ -510,10 +557,20 @@ func (r *Runner) applier() {
 			if cmd := r.model.apply(ev); cmd != nil {
 				cmds = append(cmds, cmd)
 			}
-			if ev.Kind == taskevents.RunFinished {
+			switch ev.Kind {
+			case taskevents.RunStarted:
+				r.resetFinal()
+			case taskevents.RunFinished:
 				flush()
+				r.finalize()
 				if r.prog != nil {
-					r.prog.Send(tea.Tick(200*time.Millisecond, func(time.Time) tea.Msg { return quitMsg{} }))
+					r.prog.Quit()
+				}
+				select {
+				case <-r.exited:
+				case <-time.After(2 * time.Second):
+					r.prog.Kill()
+					<-r.exited
 				}
 				return
 			}

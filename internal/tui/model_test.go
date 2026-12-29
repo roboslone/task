@@ -58,7 +58,7 @@ func TestMinimalRenderSuccessHasNoLogOrChrome(t *testing.T) {
 	}
 }
 
-func TestMinimalRenderFailureShowsLog(t *testing.T) {
+func TestMinimalRenderFailureShowsFullOutput(t *testing.T) {
 	m := newTestModel()
 	m.height = 100
 	now := time.Now()
@@ -70,19 +70,42 @@ func TestMinimalRenderFailureShowsLog(t *testing.T) {
 	m.apply(taskevents.Event{Kind: taskevents.RunFinished, Success: false})
 	out := m.render()
 	plain := stripANSI(out)
-	if !strings.Contains(plain, "✗") || !strings.Contains(plain, "logs/build.log") {
-		t.Errorf("expected FAIL and truncated log path in:\n%s", out)
+	if !strings.Contains(plain, "✗") {
+		t.Errorf("expected FAIL in:\\n%s", out)
 	}
 	if !strings.Contains(plain, "boom") {
-		t.Errorf("expected failure error in:\n%s", out)
+		t.Errorf("expected failure error in:\\n%s", out)
 	}
-	if !strings.Contains(plain, "line 9") || strings.Contains(plain, "line 0") {
-		t.Errorf("expected truncated tail output in:\n%s", out)
+	// The final must not truncate the failure output that is in memory.
+	if !strings.Contains(plain, "line 0") || !strings.Contains(plain, "line 9") {
+		t.Errorf("expected full failure output in:\\n%s", out)
+	}
+	if strings.Contains(plain, "log:") {
+		t.Errorf("expected no log path when in-memory output is complete:\\n%s", out)
 	}
 	for _, unwanted := range []string{"task TUI", "0 ok", "1 ok"} {
 		if strings.Contains(out, unwanted) {
-			t.Errorf("unexpected %q in:\n%s", unwanted, out)
+			t.Errorf("unexpected %q in:\\n%s", unwanted, out)
 		}
+	}
+}
+
+func TestFinalFailureShowsLogWhenOutputCapped(t *testing.T) {
+	m := newTestModel()
+	m.height = 100
+	now := time.Now()
+	m.apply(taskevents.Event{Kind: taskevents.TaskStart, Task: "build", Status: taskevents.StatusRunning, StartTime: now})
+	for i := 0; i < maxTaskLines+10; i++ {
+		m.apply(taskevents.Event{Kind: taskevents.StepOutput, Task: "build", Step: "build#0", Stream: "out", Data: fmt.Sprintf("line %d\n", i)})
+	}
+	m.apply(taskevents.Event{Kind: taskevents.TaskFailure, Task: "build", Error: "boom", EndTime: now})
+	m.apply(taskevents.Event{Kind: taskevents.RunFinished, Success: false})
+	out := stripANSI(m.render())
+	if !strings.Contains(out, "logs/build.log") {
+		t.Errorf("expected log path when in-memory output is capped:\\n%s", out)
+	}
+	if strings.Contains(out, "line 0\n") {
+		t.Errorf("expected capped tail to omit the oldest line:\\n%s", out)
 	}
 }
 
@@ -226,7 +249,7 @@ func TestFinalKeepsFastAndSlowWithTimings(t *testing.T) {
 	}
 }
 
-func TestFinalKeepsTailWhenOverflow(t *testing.T) {
+func TestFinalNeverDropsTasksWhenOverflow(t *testing.T) {
 	m := newModel(1, false, "")
 	m.width, m.height = 100, 5
 	m.startTime = time.Now()
@@ -237,15 +260,89 @@ func TestFinalKeepsTailWhenOverflow(t *testing.T) {
 		m.apply(taskevents.Event{Kind: taskevents.TaskSuccess, Task: name, EndTime: now})
 	}
 	m.apply(taskevents.Event{Kind: taskevents.RunFinished, Success: true})
-	out := m.render()
+	out := stripANSI(m.render())
 	t.Logf("\n%s", out)
-	if !strings.Contains(out, "q6") {
-		t.Errorf("last task missing from final tail:\n%s", out)
+	for i := 1; i <= 6; i++ {
+		if !strings.Contains(out, fmt.Sprintf("q%d", i)) {
+			t.Errorf("task q%d missing from final on a short terminal:\\n%s", i, out)
+		}
 	}
-	if !strings.Contains(out, "terminal too short") {
-		t.Errorf("expected truncation indicator in:\n%s", out)
+	if strings.Contains(out, "terminal too short") {
+		t.Errorf("final must not summarize or truncate:\\n%s", out)
 	}
-	if strings.Contains(out, "q1") {
-		t.Errorf("expected head to be omitted only with an indicator in a too-short terminal:\n%s", out)
+}
+
+func TestFinalReportNeverDropsTasks(t *testing.T) {
+	m := newTestModel()
+	m.height = 5
+	now := time.Now()
+	for i := 1; i <= 40; i++ {
+		name := fmt.Sprintf("task%02d", i)
+		m.apply(taskevents.Event{Kind: taskevents.TaskStart, Task: name, Status: taskevents.StatusRunning, StartTime: now.Add(-time.Duration(i) * time.Second)})
+		m.apply(taskevents.Event{Kind: taskevents.TaskSuccess, Task: name, EndTime: now})
+	}
+	m.apply(taskevents.Event{Kind: taskevents.RunFinished, Success: true})
+	out := m.finalReport("")
+	t.Logf("\n%s", out)
+	for i := 1; i <= 40; i++ {
+		if !strings.Contains(out, fmt.Sprintf("task%02d", i)) {
+			t.Errorf("task %02d missing from plain final report:\\n%s", i, out)
+		}
+	}
+	if strings.Contains(out, "more tasks above") || strings.Contains(out, "terminal too short") {
+		t.Errorf("plain final report must not summarize or truncate:\\n%s", out)
+	}
+}
+
+func TestFinalReportIncludesFullLogOutput(t *testing.T) {
+	dir := t.TempDir()
+	m := newTestModel()
+	m.height = 10
+	now := time.Now()
+	m.apply(taskevents.Event{Kind: taskevents.TaskStart, Task: "build", Status: taskevents.StatusRunning, StartTime: now})
+	m.apply(taskevents.Event{Kind: taskevents.StepOutput, Task: "build", Step: "build#0", Stream: "out", Data: "only one line\n"})
+	m.apply(taskevents.Event{Kind: taskevents.TaskFailure, Task: "build", Error: "boom", EndTime: now})
+	m.apply(taskevents.Event{Kind: taskevents.RunFinished, Success: false})
+
+	var log strings.Builder
+	log.WriteString("# task build\n")
+	for i := 0; i < 100; i++ {
+		fmt.Fprintf(&log, "[out] line %d\n", i)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "build.log"), []byte(log.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	out := m.finalReport(dir)
+	t.Logf("\n%s", out)
+	for _, want := range []string{"✗ build", "boom", "line 0", "line 99"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q from plain final report:\\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "log:") {
+		t.Errorf("expected full log output, not a log path:\n%s", out)
+	}
+	if strings.Contains(out, "[out]") || strings.Contains(out, "[err]") {
+		t.Errorf("expected log stream prefixes stripped:\n%s", out)
+	}
+}
+
+func TestFinalReportFallsBackToModelAndLogPath(t *testing.T) {
+	m := newTestModel()
+	m.height = 10
+	now := time.Now()
+	m.apply(taskevents.Event{Kind: taskevents.TaskStart, Task: "build", Status: taskevents.StatusRunning, StartTime: now})
+	m.apply(taskevents.Event{Kind: taskevents.StepOutput, Task: "build", Step: "build#0", Stream: "out", Data: "only line\n"})
+	m.apply(taskevents.Event{Kind: taskevents.TaskFailure, Task: "build", Error: "boom", EndTime: now})
+	m.apply(taskevents.Event{Kind: taskevents.RunFinished, Success: false})
+
+	out := m.finalReport(t.TempDir())
+	t.Logf("\n%s", out)
+	if !strings.Contains(out, "only line") {
+		t.Errorf("expected in-memory fallback output in:\n%s", out)
+	}
+	if !strings.Contains(out, "log: logs/build.log") {
+		t.Errorf("expected log path when the log is unavailable:\n%s", out)
 	}
 }

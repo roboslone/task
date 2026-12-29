@@ -80,11 +80,11 @@ Required:
 - No `website/src/latest/*` edits; use `website/src/next/*` if docs are needed. Branch `tui-renderer`; build/test. `TODO.md` is untracked.
 - Spec only; no code changes in this session.
 
-## Open questions (resolve before implementation)
+## Closed decisions
 
-1. Buildkit mode: default TTY or `--progress=plain`? Required for exact #1/#5/#8 formatting. (User has not answered; default assumption is TTY.)
-2. Stop-on-failure: keep buildkit stop or continue? The complaint is visibility; confirm whether the runner semantics should change.
-3. Multi-step tasks: show all step headers or current/last? Where in the final (row expansion/second column/footer)?
-4. Failure output in the final: inline blocks vs dedicated failure section; retain log path?
-5. Cancellation reasons available from the runner? What can be known (dependency failed, user cancel, run stop)?
-6. Exact buildkit colors for running/failed/up-to-date/skipped/cancelled (only completed blue/live gray confirmed).
+1. **Buildkit mode:** default TTY progress view (live step view). Match step headers, logs, timings, failure blocks, and the final step list. Omit the decorative build header/counts the user already rejected. Do not implement plain's `#N`/`DONE` line format as the TUI layout; plain is a separate non-TTY output mode if ever needed.
+2. **Stop-on-failure:** keep buildkit's stop-on-failure. Do not add keep-going in this spec. The fix is visibility: show the failure and the full cancellation/skip cascade with reasons.
+3. **Multi-step tasks:** show all steps/commands for each task. Live: current step header under the task header/timing, with its output. Final: all step/command headers as indented sub-lines under the task row; the task keeps one timing; no per-step timings.
+4. **Failure output in the final:** dedicated failure section after the task list, one headed block per failure (task/step/command, exit code, error, prefixed output), then the log path footer if any. The task list stays compact; the failure section makes multiple failures distinguishable. Live failure view uses the same blocks.
+5. **Cancellation:** every cancelled/skipped task must show a reason; if the runner does not provide one, plumb it or derive it from the dependency graph/event sequence. Known reasons: dependency X failed (direct/indirect), run stopped after the first failure, user interrupted, task cancelled directly. No bare "cancelled"; show the failing dependency/point. Acceptance test: failing dependency with siblings → all statuses/reasons visible.
+6. **Colors:** live output gray; completed title+timing blue; running title/timing default/white with accent spinner; failed title/timing/error red; up-to-date/cached yellow; skipped gray/dim; cancelled magenta. Indicators follow status; no whole-row mute; output gray only.

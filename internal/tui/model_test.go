@@ -159,20 +159,26 @@ func TestLiveShowsOutputAndTiming(t *testing.T) {
 	}
 }
 
-func TestLiveCombinedOutput(t *testing.T) {
+func TestLiveShowsActiveTaskOnly(t *testing.T) {
 	m := newModel(1, false, "")
 	m.width, m.height = 100, 30
 	m.startTime = time.Now()
 	m.apply(taskevents.Event{Kind: taskevents.TaskStart, Task: "a", Status: taskevents.StatusRunning})
 	m.apply(taskevents.Event{Kind: taskevents.TaskStart, Task: "b", Status: taskevents.StatusRunning})
 	m.apply(taskevents.Event{Kind: taskevents.StepOutput, Task: "a", Step: "a#0", Stream: "out", Data: "a out\n"})
-	m.apply(taskevents.Event{Kind: taskevents.StepOutput, Task: "b", Step: "b#0", Stream: "err", Data: "b err\n"})
 	out := m.render()
 	t.Logf("\n%s", out)
-	for _, want := range []string{"a out", "b err", "a|", "b!|"} {
-		if !strings.Contains(out, want) {
-			t.Errorf("missing %q in:\n%s", want, out)
-		}
+	if !strings.Contains(out, "output · a") || !strings.Contains(out, "a out") {
+		t.Errorf("expected active task a output in:\n%s", out)
+	}
+	m.apply(taskevents.Event{Kind: taskevents.StepOutput, Task: "b", Step: "b#0", Stream: "err", Data: "b err\n"})
+	out = m.render()
+	t.Logf("\n%s", out)
+	if !strings.Contains(out, "output · b") || !strings.Contains(out, "b err") {
+		t.Errorf("expected active task b output in:\n%s", out)
+	}
+	if strings.Contains(out, "a out") {
+		t.Errorf("expected only active task output, got combined wall:\n%s", out)
 	}
 }
 

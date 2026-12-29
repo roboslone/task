@@ -29,7 +29,6 @@ const (
 const (
 	maxTaskLines = 300
 	maxTaskLine  = 1000
-	maxLiveLines = 2000
 )
 
 type taskView struct {
@@ -105,7 +104,7 @@ type model struct {
 	pal         palette
 
 	dropped *int64
-	live    []string
+	lastOut map[string]time.Time
 	spin    spinner.Model
 
 	onInterrupt func()
@@ -125,6 +124,7 @@ func newModel(concurrency int, noColor bool, logPath string) *model {
 		logPath:     logPath,
 		startTime:   time.Now(),
 		dropped:     new(int64),
+		lastOut:     make(map[string]time.Time),
 		spin:        spinner.New(),
 	}
 }
@@ -248,7 +248,7 @@ func (m *model) apply(ev taskevents.Event) {
 	case taskevents.RunStarted:
 		m.tasks = make(map[string]*taskView)
 		m.order = nil
-		m.live = nil
+		m.lastOut = make(map[string]time.Time)
 		m.selected = 0
 		m.detailOff = 0
 		m.follow = true
@@ -338,7 +338,7 @@ func (m *model) apply(ev taskevents.Event) {
 			v = m.task(ev.Task)
 		}
 		v.appendOutput(ev.Data)
-		m.appendLive(ev.Task, ev.Stream, ev.Data)
+		m.lastOut[ev.Task] = time.Now()
 	case taskevents.StepExit:
 		v := m.tasks[ev.Task]
 		if v == nil {
@@ -502,36 +502,23 @@ func (m *model) renderLive() string {
 }
 
 // outputPane returns the pane header and the lines to show. In follow mode it
-// shows recent chronological output from all tasks; otherwise it shows the
-// selected task's output.
+// shows only the active running task's output (the one that most recently
+// produced output); otherwise it shows the selected task's output. Parallel
+// tasks therefore don't turn into a wall of mixed output.
 func (m *model) outputPane() (string, []string) {
 	if m.follow {
-		running := 0
-		for _, name := range m.order {
-			if m.tasks[name].status == statusRunning {
-				running++
-			}
-		}
-		if running == 0 {
+		v := m.activeTask()
+		if v == nil {
 			if len(m.order) == 0 {
 				return "output", nil
 			}
-			v := m.tasks[m.order[len(m.order)-1]]
-			body := m.taskBody(v)
-			if len(body) == 0 {
-				body = []string{m.pal.muted.Render("waiting for output…")}
-			}
-			return "output · " + v.name, body
+			v = m.tasks[m.order[len(m.order)-1]]
 		}
-		start := len(m.live) - 400
-		if start < 0 {
-			start = 0
-		}
-		body := append([]string{}, m.live[start:]...)
+		body := m.taskBody(v)
 		if len(body) == 0 {
 			body = []string{m.pal.muted.Render("waiting for output…")}
 		}
-		return "output", body
+		return "output · " + v.name, body
 	}
 	if m.selected >= 0 && m.selected < len(m.order) {
 		v := m.tasks[m.order[m.selected]]
@@ -544,39 +531,38 @@ func (m *model) outputPane() (string, []string) {
 	return "output", nil
 }
 
+// activeTask returns the running task that most recently produced output,
+// falling back to the most recently started running task.
+func (m *model) activeTask() *taskView {
+	var best *taskView
+	var bestTime time.Time
+	for _, name := range m.order {
+		v := m.tasks[name]
+		if v.status != statusRunning {
+			continue
+		}
+		if t := m.lastOut[name]; t.After(bestTime) {
+			best, bestTime = v, t
+		}
+	}
+	if best != nil {
+		return best
+	}
+	for _, name := range m.order {
+		v := m.tasks[name]
+		if v.status == statusRunning && (best == nil || v.start.After(best.start)) {
+			best = v
+		}
+	}
+	return best
+}
+
 func (m *model) taskBody(v *taskView) []string {
 	lines := append([]string{}, v.lines...)
 	if v.partial != "" {
 		lines = append(lines, v.partial)
 	}
 	return lines
-}
-
-// appendLive records complete output lines in chronological order, prefixed
-// with the task (and "!" for stderr), for the combined live pane.
-func (m *model) appendLive(task, stream, data string) {
-	if data == "" {
-		return
-	}
-	lines := strings.Split(data, "\n")
-	// Drop the trailing empty line from newline-terminated data and the
-	// partial line from unterminated data; the per-task pane shows the tail.
-	if strings.HasSuffix(data, "\n") {
-		lines = lines[:len(lines)-1]
-	} else if len(lines) > 0 {
-		lines = lines[:len(lines)-1]
-	}
-	prefix := task + "| "
-	if stream == "err" {
-		prefix = task + "!| "
-	}
-	for _, line := range lines {
-		line = strings.TrimSuffix(line, "\r")
-		m.live = append(m.live, prefix+line)
-	}
-	if len(m.live) > maxLiveLines {
-		m.live = append(m.live[:0], m.live[len(m.live)-maxLiveLines:]...)
-	}
 }
 
 // renderFinal keeps every executed task in the results, including fast ones,

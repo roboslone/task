@@ -309,8 +309,8 @@ task build --ui rich   # live TUI
 task build --ui plain  # normal output
 ```
 
-Without `--ui`, the default is plain unless the Taskfile sets `render: tui`
-or `TASK_RENDER=tui`.
+Without `--ui`, `TASK_RENDER` wins over the Taskfile's `render` setting; if
+neither requests rich, the fallback is plain.
 
 Logs are written one file per task under `logs/<task>.log`. On failure the
 final report and stderr show the log path for the failed task; successful runs

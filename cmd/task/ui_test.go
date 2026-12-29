@@ -17,7 +17,9 @@ func TestResolveRenderUI(t *testing.T) {
 		{name: "taskfile tui", taskfile: "tui", want: "rich"},
 		{name: "env tui", env: "tui", want: "rich"},
 		{name: "taskfile plain", taskfile: "plain", want: "plain"},
-		{name: "explicit plain overrides tui", cliUI: strptr("plain"), taskfile: "tui", want: "plain"},
+		{name: "env tui beats taskfile plain", cliUI: nil, taskfile: "plain", env: "tui", want: "rich"},
+		{name: "env plain beats taskfile tui", cliUI: nil, taskfile: "tui", env: "plain", want: "plain"},
+		{name: "explicit plain overrides tui", cliUI: strptr("plain"), taskfile: "tui", env: "tui", want: "plain"},
 		{name: "explicit rich overrides plain", cliUI: strptr("rich"), taskfile: "plain", want: "rich"},
 		{name: "invalid ui", cliUI: strptr("both"), wantErr: true},
 	}

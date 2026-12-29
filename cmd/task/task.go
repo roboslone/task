@@ -276,13 +276,13 @@ func run() (err error) {
 }
 
 // resolveRenderUI decides the renderer. A nil --ui means it was not set, so
-// the Taskfile render field and TASK_RENDER can opt into rich; otherwise the
-// default is plain. An explicit --ui wins over both.
+// TASK_RENDER wins over the Taskfile render setting; if neither asks for rich,
+// the fallback is plain. An explicit --ui wins over both.
 func resolveRenderUI(cliUI *string, taskfileRender, envRender string) (string, error) {
 	if cliUI == nil {
-		render := taskfileRender
+		render := envRender
 		if render == "" {
-			render = envRender
+			render = taskfileRender
 		}
 		if render == "tui" {
 			return "rich", nil

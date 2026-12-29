@@ -413,7 +413,12 @@ func stepSuffix(err string) string {
 // ---------------------------------------------------------------------------
 
 func (m *model) View() tea.View {
-	return tea.NewView(m.render())
+	v := tea.NewView(m.render())
+	// Use the alternate screen so the live frames never land in the normal
+	// scrollback. Bubble Tea restores the previous screen when the program
+	// quits; Stop then prints the plain final report on that screen.
+	v.AltScreen = true
+	return v
 }
 
 func (m *model) render() string {

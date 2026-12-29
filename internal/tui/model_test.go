@@ -328,6 +328,13 @@ func TestFinalReportIncludesFullLogOutput(t *testing.T) {
 	}
 }
 
+func TestViewUsesAlternateScreen(t *testing.T) {
+	m := newTestModel()
+	if !m.View().AltScreen {
+		t.Errorf("expected the alternate screen so live frames don't pollute normal scrollback")
+	}
+}
+
 func TestFinalReportKeepsStatusColors(t *testing.T) {
 	m := newTestModel()
 	m.height = 100

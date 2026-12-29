@@ -214,7 +214,7 @@ func (r *Runner) finalize() {
 		return
 	}
 	r.finalDone = true
-	r.finalText = r.model.finalReport(r.opts.LogDir)
+	r.finalText = r.model.finalReportColor(r.opts.LogDir)
 	close(r.finalized)
 }
 

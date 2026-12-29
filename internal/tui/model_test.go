@@ -328,6 +328,48 @@ func TestFinalReportIncludesFullLogOutput(t *testing.T) {
 	}
 }
 
+func TestFinalReportKeepsStatusColors(t *testing.T) {
+	m := newTestModel()
+	m.height = 100
+	now := time.Now()
+	m.configure("logs")
+	m.apply(taskevents.Event{Kind: taskevents.TaskStart, Task: "ok", Status: taskevents.StatusRunning, StartTime: now})
+	m.apply(taskevents.Event{Kind: taskevents.TaskSuccess, Task: "ok", EndTime: now})
+	m.apply(taskevents.Event{Kind: taskevents.TaskStart, Task: "bad", Status: taskevents.StatusRunning, StartTime: now})
+	m.apply(taskevents.Event{Kind: taskevents.StepOutput, Task: "bad", Step: "bad#0", Stream: "out", Data: "boom out\n"})
+	m.apply(taskevents.Event{Kind: taskevents.TaskFailure, Task: "bad", Error: "boom", EndTime: now})
+	m.apply(taskevents.Event{Kind: taskevents.RunFinished, Success: false})
+
+	out := m.finalReportColor("")
+	plain := stripANSI(out)
+	t.Logf("\n%s", out)
+	for _, want := range []string{"✓ ok", "✗ bad", "boom out", "error: boom"} {
+		if !strings.Contains(plain, want) {
+			t.Errorf("missing %q from colored final report:\n%s", want, plain)
+		}
+	}
+	if !strings.Contains(out, m.pal.success.Render("ok")) {
+		t.Errorf("successful task should be blue in final report:\n%s", out)
+	}
+	if !strings.Contains(out, m.pal.failure.Render("bad")) {
+		t.Errorf("failed task should be red in final report:\n%s", out)
+	}
+	if !strings.Contains(out, m.pal.white.Render("boom out")) {
+		t.Errorf("failure output should be white in final report:\n%s", out)
+	}
+	if plain == out {
+		t.Errorf("expected ANSI colors in final report")
+	}
+
+	plainReport := m.finalReport("")
+	if strings.Contains(plainReport, "\x1b") {
+		t.Errorf("plain final report should not contain ANSI:\n%s", plainReport)
+	}
+	if !strings.Contains(plainReport, "boom out") {
+		t.Errorf("plain final report lost output:\n%s", plainReport)
+	}
+}
+
 func TestFinalReportFallsBackToModelAndLogPath(t *testing.T) {
 	m := newTestModel()
 	m.height = 10

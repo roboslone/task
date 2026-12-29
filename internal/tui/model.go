@@ -530,12 +530,45 @@ func (m *model) failureBlock(v *taskView) []string {
 	return lines
 }
 
-// finalReport returns the complete final screen as plain text. Unlike the
-// renderer it never truncates or summarizes: every task is listed in internal
-// order and every failure block includes the task's full output from its log
-// (or the in-memory tail when the log is unavailable).
+// finalReport returns the complete final screen as plain text (no ANSI).
+// Unlike the renderer it never truncates or summarizes: every task is listed
+// in internal order and every failure block includes the task's full output
+// from its log (or the in-memory tail when the log is unavailable).
 func (m *model) finalReport(logDir string) string {
-	var b strings.Builder
+	return joinReportLines(m.finalReportLines(logDir, false))
+}
+
+// finalReportColor is the report the TUI prints on exit: the same complete,
+// untruncated report with status colors. With noColor the palette styles are
+// plain, so the output remains plain.
+func (m *model) finalReportColor(logDir string) string {
+	return joinReportLines(m.finalReportLines(logDir, true))
+}
+
+func joinReportLines(lines []string) string {
+	if len(lines) == 0 {
+		return ""
+	}
+	return strings.Join(lines, "\n") + "\n"
+}
+
+// finalReportLines builds the complete final report. When styled is true the
+// rows, errors, output and log paths use the status palette; otherwise they
+// are plain text. Output is never truncated or summarized.
+func (m *model) finalReportLines(logDir string, styled bool) []string {
+	row := func(v *taskView) string {
+		if styled {
+			return m.listRow(v)
+		}
+		return m.plainRow(v)
+	}
+	styledLine := func(s string) string {
+		if styled {
+			return m.pal.white.Render(s)
+		}
+		return s
+	}
+	out := make([]string, 0, len(m.order))
 	failures := make([]*taskView, 0)
 	for _, name := range m.order {
 		v := m.tasks[name]
@@ -546,28 +579,32 @@ func (m *model) finalReport(logDir string) string {
 			failures = append(failures, v)
 			continue
 		}
-		fmt.Fprintf(&b, "%s\n", m.plainRow(v))
+		out = append(out, row(v))
 	}
 	for _, v := range failures {
-		fmt.Fprintf(&b, "%s\n", m.plainRow(v))
+		out = append(out, row(v))
 		if v.err != "" {
-			fmt.Fprintf(&b, "error: %s\n", v.err)
+			out = append(out, styledLine("error: "+v.err))
 		}
 		lines, ok := m.logOutputLines(v, logDir)
 		if !ok {
 			lines = m.allOutputLines(v)
 			if p := m.logPathFor(v.name); p != "" {
-				fmt.Fprintf(&b, "log: %s\n", p)
+				out = append(out, styledLine("log: "+p))
 			}
 		}
-		for _, line := range lines {
-			fmt.Fprintf(&b, "%s\n", line)
+		for _, l := range lines {
+			out = append(out, styledLine(l))
 		}
 	}
 	if m.interrupted {
-		fmt.Fprintln(&b, "interrupted")
+		if styled {
+			out = append(out, m.pal.muted.Render("interrupted"))
+		} else {
+			out = append(out, "interrupted")
+		}
 	}
-	return b.String()
+	return out
 }
 
 // plainRow is the uncolored form of a task row.

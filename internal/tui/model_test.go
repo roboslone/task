@@ -1,8 +1,10 @@
 package tui
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -125,4 +127,94 @@ func TestPerTaskLogs(t *testing.T) {
 		_ = f.Close()
 	}
 	r.logsMu.Unlock()
+}
+
+func TestLiveShowsOutputAndTiming(t *testing.T) {
+	m := newModel(1, false, "")
+	m.width, m.height = 100, 30
+	m.startTime = time.Now()
+	m.apply(taskevents.Event{
+		Kind:      taskevents.TaskStart,
+		Task:      "slow",
+		Status:    taskevents.StatusRunning,
+		StartTime: time.Now().Add(-2 * time.Second),
+	})
+	m.apply(taskevents.Event{
+		Kind:   taskevents.StepOutput,
+		Task:   "slow",
+		Step:   "slow#0",
+		Stream: "out",
+		Data:   "hello\nworld\n",
+	})
+	out := m.render()
+	t.Logf("\n%s", out)
+	plain := stripANSI(out)
+	for _, want := range []string{"slow", "hello", "world", "output"} {
+		if !strings.Contains(plain, want) {
+			t.Errorf("missing %q in:\n%s", want, out)
+		}
+	}
+	if !regexp.MustCompile(`RUNNING slow \d+s`).MatchString(plain) {
+		t.Errorf("missing live timing in:\n%s", out)
+	}
+}
+
+func TestLiveCombinedOutput(t *testing.T) {
+	m := newModel(1, false, "")
+	m.width, m.height = 100, 30
+	m.startTime = time.Now()
+	m.apply(taskevents.Event{Kind: taskevents.TaskStart, Task: "a", Status: taskevents.StatusRunning})
+	m.apply(taskevents.Event{Kind: taskevents.TaskStart, Task: "b", Status: taskevents.StatusRunning})
+	m.apply(taskevents.Event{Kind: taskevents.StepOutput, Task: "a", Step: "a#0", Stream: "out", Data: "a out\n"})
+	m.apply(taskevents.Event{Kind: taskevents.StepOutput, Task: "b", Step: "b#0", Stream: "err", Data: "b err\n"})
+	out := m.render()
+	t.Logf("\n%s", out)
+	for _, want := range []string{"a out", "b err", "a|", "b!|"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in:\n%s", want, out)
+		}
+	}
+}
+
+func TestFinalKeepsFastAndSlowWithTimings(t *testing.T) {
+	m := newModel(1, false, "")
+	m.width, m.height = 100, 20
+	m.startTime = time.Now()
+	now := time.Now()
+	m.apply(taskevents.Event{Kind: taskevents.TaskStart, Task: "fast", Status: taskevents.StatusRunning, StartTime: now.Add(-3 * time.Second)})
+	m.apply(taskevents.Event{Kind: taskevents.TaskSuccess, Task: "fast", EndTime: now.Add(-2 * time.Second)})
+	m.apply(taskevents.Event{Kind: taskevents.TaskStart, Task: "slow", Status: taskevents.StatusRunning, StartTime: now.Add(-8 * time.Second)})
+	m.apply(taskevents.Event{Kind: taskevents.TaskSuccess, Task: "slow", EndTime: now})
+	m.apply(taskevents.Event{Kind: taskevents.RunFinished, Success: true})
+	out := m.render()
+	t.Logf("\n%s", out)
+	for _, want := range []string{"fast", "slow", "OK", "1s", "8s"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "+") {
+		t.Errorf("unexpected truncation:\n%s", out)
+	}
+}
+
+func TestFinalKeepsHeadWhenOverflow(t *testing.T) {
+	m := newModel(1, false, "")
+	m.width, m.height = 100, 5
+	m.startTime = time.Now()
+	now := time.Now()
+	for i := 1; i <= 6; i++ {
+		name := fmt.Sprintf("q%d", i)
+		m.apply(taskevents.Event{Kind: taskevents.TaskStart, Task: name, Status: taskevents.StatusRunning, StartTime: now.Add(-10 * time.Second)})
+		m.apply(taskevents.Event{Kind: taskevents.TaskSuccess, Task: name, EndTime: now})
+	}
+	m.apply(taskevents.Event{Kind: taskevents.RunFinished, Success: true})
+	out := m.render()
+	t.Logf("\n%s", out)
+	if !strings.Contains(out, "q1") {
+		t.Errorf("first task missing from final:\n%s", out)
+	}
+	if !strings.Contains(out, "+2 more") {
+		t.Errorf("expected +2 more indicator in:\n%s", out)
+	}
 }

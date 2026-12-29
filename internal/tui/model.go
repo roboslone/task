@@ -28,6 +28,7 @@ const (
 const (
 	maxTaskLines = 300
 	maxTaskLine  = 1000
+	maxLiveLines = 2000
 )
 
 type taskView struct {
@@ -103,6 +104,7 @@ type model struct {
 	pal         palette
 
 	dropped *int64
+	live    []string
 
 	onInterrupt func()
 	interrupted bool
@@ -232,6 +234,7 @@ func (m *model) apply(ev taskevents.Event) {
 	case taskevents.RunStarted:
 		m.tasks = make(map[string]*taskView)
 		m.order = nil
+		m.live = nil
 		m.selected = 0
 		m.detailOff = 0
 		m.follow = true
@@ -321,6 +324,7 @@ func (m *model) apply(ev taskevents.Event) {
 			v = m.task(ev.Task)
 		}
 		v.appendOutput(ev.Data)
+		m.appendLive(ev.Task, ev.Stream, ev.Data)
 	case taskevents.StepExit:
 		v := m.tasks[ev.Task]
 		if v == nil {
@@ -425,36 +429,187 @@ func (m *model) render() string {
 	if m.width <= 0 || m.height <= 0 {
 		return ""
 	}
-	return m.renderList()
+	if m.final {
+		return m.renderFinal()
+	}
+	return m.renderLive()
 }
 
-// renderList is the minimal, buildx-style view: just the tasks and their
-// status. No header, counters, footer or detail pane.
-func (m *model) renderList() string {
-	if len(m.order) == 0 {
-		if m.final {
-			return ""
-		}
-		return truncate(m.pal.muted.Render("waiting for tasks…"), m.width)
-	}
+// renderLive shows the task list with live timings and recent output. While
+// tasks run, the pane shows the chronological output of all tasks; once one
+// is selected (or after a failure), it shows that task's output instead.
+func (m *model) renderLive() string {
 	rows := make([]string, 0, len(m.order))
 	for _, name := range m.order {
 		rows = append(rows, m.listRow(m.tasks[name]))
 	}
-	// Fit the terminal: show the most recent tasks when there are more than
-	// a terminal can display.
-	if len(rows) > m.height {
-		rows = rows[len(rows)-m.height:]
+	if len(rows) == 0 {
+		return truncate(m.pal.muted.Render("waiting for tasks…"), m.width)
 	}
-	lines := rows
-	if m.final && !m.success {
-		if m.interrupted {
-			lines = append(lines, "")
-			lines = append(lines, m.pal.muted.Render("interrupted"))
-		} else if m.logPath != "" {
-			lines = append(lines, "")
-			lines = append(lines, m.pal.muted.Render("log: "+truncate(m.logPath, m.width)))
+
+	// Give the output pane at least 3 lines (blank, header, one line); the
+	// list gets the rest.
+	maxList := m.height * 2 / 5
+	if maxList < 3 {
+		maxList = 3
+	}
+	if maxList > len(rows) {
+		maxList = len(rows)
+	}
+	if m.height-maxList < 3 {
+		maxList = m.height - 3
+	}
+	if maxList < 1 {
+		maxList = 1
+	}
+	if maxList > len(rows) {
+		maxList = len(rows)
+	}
+	listLines := append([]string{}, rows[:maxList]...)
+	if more := len(rows) - maxList; more > 0 {
+		listLines = append(listLines, m.pal.muted.Render(fmt.Sprintf("+%d more", more)))
+	}
+
+	outH := m.height - len(listLines) - 1 // blank line before the pane
+	if outH < 1 {
+		outH = 1
+	}
+	header, body := m.outputPane()
+	if avail := outH - 1; avail > 0 {
+		if avail > len(body) {
+			avail = len(body)
 		}
+		body = body[:avail]
+	}
+	lines := append(append([]string{}, listLines...), "")
+	lines = append(lines, header)
+	lines = append(lines, body...)
+	return fitLines(lines, m.width, m.height)
+}
+
+// outputPane returns the pane header and the lines to show. In follow mode it
+// shows recent chronological output from all tasks; otherwise it shows the
+// selected task's output.
+func (m *model) outputPane() (string, []string) {
+	if m.follow {
+		running := 0
+		for _, name := range m.order {
+			if m.tasks[name].status == statusRunning {
+				running++
+			}
+		}
+		if running == 0 {
+			if len(m.order) == 0 {
+				return "output", nil
+			}
+			v := m.tasks[m.order[len(m.order)-1]]
+			body := m.taskBody(v)
+			if len(body) == 0 {
+				body = []string{m.pal.muted.Render("waiting for output…")}
+			}
+			return "output · " + v.name, body
+		}
+		start := len(m.live) - 400
+		if start < 0 {
+			start = 0
+		}
+		body := append([]string{}, m.live[start:]...)
+		if len(body) == 0 {
+			body = []string{m.pal.muted.Render("waiting for output…")}
+		}
+		return "output", body
+	}
+	if m.selected >= 0 && m.selected < len(m.order) {
+		v := m.tasks[m.order[m.selected]]
+		body := m.taskBody(v)
+		if len(body) == 0 {
+			body = []string{m.pal.muted.Render("waiting for output…")}
+		}
+		return "output · " + v.name, body
+	}
+	return "output", nil
+}
+
+func (m *model) taskBody(v *taskView) []string {
+	lines := append([]string{}, v.lines...)
+	if v.partial != "" {
+		lines = append(lines, v.partial)
+	}
+	return lines
+}
+
+// appendLive records complete output lines in chronological order, prefixed
+// with the task (and "!" for stderr), for the combined live pane.
+func (m *model) appendLive(task, stream, data string) {
+	if data == "" {
+		return
+	}
+	lines := strings.Split(data, "\n")
+	// Drop the trailing empty line from newline-terminated data and the
+	// partial line from unterminated data; the per-task pane shows the tail.
+	if strings.HasSuffix(data, "\n") {
+		lines = lines[:len(lines)-1]
+	} else if len(lines) > 0 {
+		lines = lines[:len(lines)-1]
+	}
+	prefix := task + "| "
+	if stream == "err" {
+		prefix = task + "!| "
+	}
+	for _, line := range lines {
+		line = strings.TrimSuffix(line, "\r")
+		m.live = append(m.live, prefix+line)
+	}
+	if len(m.live) > maxLiveLines {
+		m.live = append(m.live[:0], m.live[len(m.live)-maxLiveLines:]...)
+	}
+}
+
+// renderFinal keeps every executed task in the results, including fast ones,
+// with timings. If the terminal is too short it keeps the earliest tasks and
+// the footer and summarizes the remainder instead of dropping the head.
+func (m *model) renderFinal() string {
+	rows := make([]string, 0, len(m.order))
+	for _, name := range m.order {
+		rows = append(rows, m.listRow(m.tasks[name]))
+	}
+	footer := ""
+	if !m.success {
+		if m.interrupted {
+			footer = m.pal.muted.Render("interrupted")
+		} else if m.logPath != "" {
+			footer = m.pal.muted.Render("log: " + truncate(m.logPath, m.width))
+		}
+	}
+	total := len(rows)
+	if footer != "" {
+		total++
+	}
+	if total <= m.height {
+		lines := rows
+		if footer != "" {
+			lines = append(lines, footer)
+		}
+		return fitLines(lines, m.width, m.height)
+	}
+	// Reserve the footer (if any) and one line for the "+N more" indicator.
+	show := m.height - 1
+	if footer != "" {
+		show--
+	}
+	if show < 0 {
+		show = 0
+	}
+	if show > len(rows) {
+		show = len(rows)
+	}
+	hidden := len(rows) - show
+	lines := append([]string{}, rows[:show]...)
+	if hidden > 0 {
+		lines = append(lines, m.pal.muted.Render(fmt.Sprintf("+%d more (see logs)", hidden)))
+	}
+	if footer != "" {
+		lines = append(lines, footer)
 	}
 	return fitLines(lines, m.width, m.height)
 }
@@ -466,11 +621,34 @@ func (m *model) listRow(v *taskView) string {
 	if v.status != statusRunning && v.status != statusFailure {
 		name = m.pal.muted.Render(name)
 	}
-	line := style.Render(label) + " " + name
+	line := style.Render(label) + " " + name + " " + m.pal.muted.Render(m.duration(v))
 	if v.status == statusRunning {
 		line = m.pal.accent.Render(line)
 	}
 	return truncate(line, m.width)
+}
+
+func (m *model) duration(v *taskView) string {
+	switch v.status {
+	case statusUpToDate:
+		return "cached"
+	case statusPending, statusSkipped:
+		return "-"
+	}
+	return formatDuration(v.elapsed())
+}
+
+func formatDuration(d time.Duration) string {
+	if d < time.Second {
+		return fmt.Sprintf("%.1fs", d.Seconds())
+	}
+	if d < time.Minute {
+		return fmt.Sprintf("%ds", int(d.Seconds()))
+	}
+	if d < time.Hour {
+		return fmt.Sprintf("%dm%02ds", int(d.Minutes()), int(d.Seconds())%60)
+	}
+	return fmt.Sprintf("%dh%02dm", int(d.Hours()), int(d.Minutes())%60)
 }
 
 func (m *model) statusStyle(s viewStatus) lipgloss.Style {

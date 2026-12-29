@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
 	"os"
 	"os/signal"
@@ -27,7 +28,7 @@ import (
 
 func main() {
 	if err := run(); err != nil {
-		if isTUIInterrupted(err) {
+		if stderrors.Is(err, task.ErrInterrupted) {
 			os.Exit(130)
 		}
 		l := &logger.Logger{
@@ -203,12 +204,8 @@ func run() error {
 	specialVars.Set("CLI_OFFLINE", ast.Var{Value: flags.Offline})
 	specialVars.Set("CLI_ASSUME_YES", ast.Var{Value: flags.AssumeYes})
 	e.Taskfile.Vars.ReverseMerge(specialVars, nil)
-	if !flags.Watch {
-		e.InterceptInterruptSignals()
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(context.Canceled)
 
 	// The TUI is opt-in and only for interactive terminals. An explicit --ui rich
 	// without a TTY is an error; an implicit config request falls back to
@@ -241,12 +238,12 @@ func run() error {
 		if err != nil {
 			return err
 		}
-		// finish needs the original run error, not the wrapped sentinel
+		// finish needs the original run error, not the interrupt sentinel
 		// returned to main.
 		defer func() { session.finish(runErr) }()
 		session.runner.SetInterruptHandler(func() {
 			e.InterruptTUI()
-			cancel()
+			cancel(task.ErrInterrupted)
 		})
 
 		// SIGTERM/SIGHUP should cancel the run and restore the terminal, not
@@ -257,8 +254,10 @@ func run() error {
 		go func() {
 			<-sigCh
 			e.InterruptTUI()
-			cancel()
+			cancel(task.ErrInterrupted)
 		}()
+	} else if !flags.Watch {
+		e.InterceptInterruptSignals(cancel)
 	}
 
 	if flags.Status {
@@ -266,7 +265,10 @@ func run() error {
 	}
 
 	runErr = e.Run(ctx, calls...)
-	return interruptedError(runErr, session != nil && e.TUIInterrupted())
+	if stderrors.Is(context.Cause(ctx), task.ErrInterrupted) {
+		return task.ErrInterrupted
+	}
+	return runErr
 }
 
 // resolveRenderUI decides the renderer. A nil --ui means it was not set, so

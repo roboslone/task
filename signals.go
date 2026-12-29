@@ -1,6 +1,7 @@
 package task
 
 import (
+	"context"
 	"os"
 	"os/signal"
 	"syscall"
@@ -13,7 +14,7 @@ const maxInterruptSignals = 3
 // NOTE(@andreynering): This function intercepts SIGINT and SIGTERM signals
 // so the Task process is not killed immediately and processes running have
 // time to do cleanup work.
-func (e *Executor) InterceptInterruptSignals() {
+func (e *Executor) InterceptInterruptSignals(cancel context.CancelCauseFunc) {
 	ch := make(chan os.Signal, maxInterruptSignals)
 	signal.Notify(ch, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 
@@ -27,6 +28,7 @@ func (e *Executor) InterceptInterruptSignals() {
 			}
 
 			e.Logger.Outf(logger.Yellow, "task: Signal received: %q\n", sig)
+			cancel(ErrInterrupted)
 		}
 	}()
 }

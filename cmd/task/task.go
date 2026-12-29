@@ -213,29 +213,27 @@ func run() (err error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	// The TUI is opt-in and only for interactive terminals. Explicit --tui
-	// without a TTY is an error; an implicit config/default request falls back
-	// to normal output.
+	// The TUI is opt-in and only for interactive terminals. An explicit --ui rich
+	// without a TTY is an error; an implicit config request falls back to
+	// normal output. --ui plain forces normal output.
+	ui, err := resolveRenderUI(flags.UI, flags.UISet, e.Taskfile.Render, os.Getenv("TASK_RENDER"))
+	if err != nil {
+		return err
+	}
 	tuiEnabled := false
-	if !flags.Plain && !flags.Dry && !flags.Summary && !flags.Status && !listOptions.ShouldListTasks() {
-		render := e.Taskfile.Render
-		if render == "" {
-			render = os.Getenv("TASK_RENDER")
-		}
-		tuiEnabled = flags.TUIRender || render == "tui"
-		if tuiEnabled {
-			if !term.IsTerminal() {
-				if flags.TUIRender {
-					return fmt.Errorf("task: --tui requires an interactive terminal (stdin and stdout must be TTYs)")
-				}
-				tuiEnabled = false
-			} else if e.CanPrompt() {
-				fmt.Fprintf(os.Stderr, "task: interactive prompts are active; using normal output instead of the TUI\n")
-				tuiEnabled = false
-			} else if interactive := e.InteractiveTasks(calls); len(interactive) > 0 {
-				fmt.Fprintf(os.Stderr, "task: interactive task(s) %s found; using normal output instead of the TUI\n", strings.Join(interactive, ", "))
-				tuiEnabled = false
+	if ui == "rich" && !flags.Dry && !flags.Summary && !flags.Status && !listOptions.ShouldListTasks() {
+		tuiEnabled = true
+		if !term.IsTerminal() {
+			if flags.UISet {
+				return fmt.Errorf("task: --ui rich requires an interactive terminal (stdin and stdout must be TTYs)")
 			}
+			tuiEnabled = false
+		} else if e.CanPrompt() {
+			fmt.Fprintf(os.Stderr, "task: interactive prompts are active; using normal output instead of the TUI\n")
+			tuiEnabled = false
+		} else if interactive := e.InteractiveTasks(calls); len(interactive) > 0 {
+			fmt.Fprintf(os.Stderr, "task: interactive task(s) %s found; using normal output instead of the TUI\n", strings.Join(interactive, ", "))
+			tuiEnabled = false
 		}
 	}
 
@@ -275,4 +273,28 @@ func run() (err error) {
 		return err
 	}
 	return nil
+}
+
+// resolveRenderUI decides the renderer. An explicit --ui wins over the
+// Taskfile render field and TASK_RENDER; otherwise the Taskfile/env can opt
+// into rich, and the default is plain.
+func resolveRenderUI(cliUI string, cliSet bool, taskfileRender, envRender string) (string, error) {
+	if !cliSet {
+		render := taskfileRender
+		if render == "" {
+			render = envRender
+		}
+		if render == "tui" {
+			return "rich", nil
+		}
+		return "plain", nil
+	}
+	switch cliUI {
+	case "plain":
+		return "plain", nil
+	case "rich":
+		return "rich", nil
+	default:
+		return "", fmt.Errorf("task: --ui must be plain or rich (got %q)", cliUI)
+	}
 }

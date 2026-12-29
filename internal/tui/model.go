@@ -477,7 +477,7 @@ func (m *model) liveBaseRows() []string {
 // blocks. There are no command/delimiter lines; task names identify tasks.
 func (m *model) renderFinal() string {
 	full := m.finalFull()
-	if len(full) <= m.height {
+	if len(full) < m.height {
 		return fitLines(full, m.width, m.height)
 	}
 	return fitLines(m.finalShort(), m.width, m.height)

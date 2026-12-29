@@ -149,7 +149,7 @@ func TestLiveShowsOutputAndTiming(t *testing.T) {
 	out := m.render()
 	t.Logf("\n%s", out)
 	plain := stripANSI(out)
-	for _, want := range []string{"slow", "hello", "world", "output"} {
+	for _, want := range []string{"slow", "hello", "world"} {
 		if !strings.Contains(plain, want) {
 			t.Errorf("missing %q in:\n%s", want, out)
 		}
@@ -168,14 +168,14 @@ func TestLiveShowsActiveTaskOnly(t *testing.T) {
 	m.apply(taskevents.Event{Kind: taskevents.StepOutput, Task: "a", Step: "a#0", Stream: "out", Data: "a out\n"})
 	out := m.render()
 	t.Logf("\n%s", out)
-	if !strings.Contains(out, "output · a") || !strings.Contains(out, "a out") {
-		t.Errorf("expected active task a output in:\n%s", out)
+	if !strings.Contains(out, "a out") || strings.Contains(out, "output ·") {
+		t.Errorf("expected active task a output inline in:\n%s", out)
 	}
 	m.apply(taskevents.Event{Kind: taskevents.StepOutput, Task: "b", Step: "b#0", Stream: "err", Data: "b err\n"})
 	out = m.render()
 	t.Logf("\n%s", out)
-	if !strings.Contains(out, "output · b") || !strings.Contains(out, "b err") {
-		t.Errorf("expected active task b output in:\n%s", out)
+	if !strings.Contains(out, "b err") || strings.Contains(out, "output ·") {
+		t.Errorf("expected active task b output inline in:\n%s", out)
 	}
 	if strings.Contains(out, "a out") {
 		t.Errorf("expected only active task output, got combined wall:\n%s", out)
@@ -204,7 +204,7 @@ func TestFinalKeepsFastAndSlowWithTimings(t *testing.T) {
 	}
 }
 
-func TestFinalKeepsHeadWhenOverflow(t *testing.T) {
+func TestFinalKeepsTailWhenOverflow(t *testing.T) {
 	m := newModel(1, false, "")
 	m.width, m.height = 100, 5
 	m.startTime = time.Now()
@@ -217,10 +217,10 @@ func TestFinalKeepsHeadWhenOverflow(t *testing.T) {
 	m.apply(taskevents.Event{Kind: taskevents.RunFinished, Success: true})
 	out := m.render()
 	t.Logf("\n%s", out)
-	if !strings.Contains(out, "q1") {
-		t.Errorf("first task missing from final:\n%s", out)
+	if !strings.Contains(out, "q6") {
+		t.Errorf("last task missing from final tail:\n%s", out)
 	}
-	if !strings.Contains(out, "+2 more") {
-		t.Errorf("expected +2 more indicator in:\n%s", out)
+	if strings.Contains(out, "+2 more") {
+		t.Errorf("unexpected truncation indicator in:\n%s", out)
 	}
 }

@@ -414,79 +414,51 @@ func (m *model) render() string {
 	return m.renderLive()
 }
 
-// renderLive shows the task list with live timings and the active task's
-// output (or the failed task after a failure).
+// renderLive shows the task headers with the active task's output inline
+// beneath its line, buildkit-style. When the terminal is short it keeps the
+// active block and the newest headers, so the running output stays visible.
 func (m *model) renderLive() string {
-	rows := make([]string, 0, len(m.order))
-	for _, name := range m.order {
-		rows = append(rows, m.listRow(m.tasks[name]))
-	}
-	if len(rows) == 0 {
-		return truncate(m.pal.muted.Render("waiting for tasks…"), m.width)
-	}
-
-	// Give the output pane at least 3 lines (blank, header, one line); the
-	// list gets the rest.
-	maxList := m.height * 2 / 5
-	if maxList < 3 {
-		maxList = 3
-	}
-	if maxList > len(rows) {
-		maxList = len(rows)
-	}
-	if m.height-maxList < 3 {
-		maxList = m.height - 3
-	}
-	if maxList < 1 {
-		maxList = 1
-	}
-	if maxList > len(rows) {
-		maxList = len(rows)
-	}
-	listLines := append([]string{}, rows[:maxList]...)
-	if more := len(rows) - maxList; more > 0 {
-		listLines = append(listLines, m.pal.muted.Render(fmt.Sprintf("+%d more", more)))
-	}
-
-	outH := m.height - len(listLines) - 1 // blank line before the pane
-	if outH < 1 {
-		outH = 1
-	}
-	header, body := m.outputPane()
-	if avail := outH - 1; avail > 0 {
-		if avail > len(body) {
-			avail = len(body)
-		}
-		body = body[:avail]
-	}
-	lines := append(append([]string{}, listLines...), "")
-	lines = append(lines, header)
-	lines = append(lines, body...)
-	return fitLines(lines, m.width, m.height)
-}
-
-// outputPane returns the pane header and the lines to show. It shows the
-// active running task's output (the one that most recently produced output),
-// or the failed task after a failure. Parallel tasks therefore don't turn
-// into a wall of mixed output.
-func (m *model) outputPane() (string, []string) {
-	v := m.activeTask()
+	active := m.activeTask()
 	if m.failed != "" {
 		if f, ok := m.tasks[m.failed]; ok {
-			v = f
+			active = f
 		}
 	}
-	if v == nil {
-		if len(m.order) == 0 {
-			return "output", nil
+	headers := make([]string, 0, len(m.order))
+	for _, name := range m.order {
+		if m.tasks[name] == active {
+			continue
 		}
-		v = m.tasks[m.order[len(m.order)-1]]
+		headers = append(headers, m.listRow(m.tasks[name]))
 	}
-	body := m.taskBody(v)
+	if active == nil {
+		lines := append([]string{}, headers...)
+		if len(lines) > m.height {
+			lines = lines[len(lines)-m.height:]
+		}
+		return fitLines(lines, m.width, m.height)
+	}
+	body := m.taskBody(active)
 	if len(body) == 0 {
 		body = []string{m.pal.muted.Render("waiting for output…")}
 	}
-	return "output · " + v.name, body
+	out := body
+	if len(out) > m.height-1 {
+		out = out[len(out)-(m.height-1):]
+	}
+	block := append([]string{m.listRow(active)}, out...)
+	room := m.height - len(block)
+	if room > len(headers) {
+		room = len(headers)
+	}
+	if room > 0 {
+		headers = headers[len(headers)-room:]
+	}
+	lines := append(append([]string{}, headers...), block...)
+	if len(lines) > m.height {
+		lines = lines[len(lines)-m.height:]
+	}
+	return fitLines(lines, m.width, m.height)
 }
 
 // activeTask returns the running task that most recently produced output,
@@ -524,8 +496,8 @@ func (m *model) taskBody(v *taskView) []string {
 }
 
 // renderFinal keeps every executed task in the results, including fast ones,
-// with timings. If the terminal is too short it keeps the earliest tasks and
-// the footer and summarizes the remainder instead of dropping the head.
+// with timings. When the terminal is too short it keeps the newest tasks and
+// the footer instead of truncating the head or hiding work behind "+N more".
 func (m *model) renderFinal() string {
 	rows := make([]string, 0, len(m.order))
 	for _, name := range m.order {
@@ -539,35 +511,12 @@ func (m *model) renderFinal() string {
 			footer = m.pal.muted.Render("log: " + truncate(m.logPath, m.width))
 		}
 	}
-	total := len(rows)
-	if footer != "" {
-		total++
-	}
-	if total <= m.height {
-		lines := rows
-		if footer != "" {
-			lines = append(lines, footer)
-		}
-		return fitLines(lines, m.width, m.height)
-	}
-	// Reserve the footer (if any) and one line for the "+N more" indicator.
-	show := m.height - 1
-	if footer != "" {
-		show--
-	}
-	if show < 0 {
-		show = 0
-	}
-	if show > len(rows) {
-		show = len(rows)
-	}
-	hidden := len(rows) - show
-	lines := append([]string{}, rows[:show]...)
-	if hidden > 0 {
-		lines = append(lines, m.pal.muted.Render(fmt.Sprintf("+%d more (see logs)", hidden)))
-	}
+	lines := append([]string{}, rows...)
 	if footer != "" {
 		lines = append(lines, footer)
+	}
+	if len(lines) > m.height {
+		lines = lines[len(lines)-m.height:]
 	}
 	return fitLines(lines, m.width, m.height)
 }

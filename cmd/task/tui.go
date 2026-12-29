@@ -1,10 +1,7 @@
 package main
 
 import (
-	"fmt"
-	"os"
 	"path/filepath"
-	"strings"
 
 	"github.com/go-task/task/v3"
 	"github.com/go-task/task/v3/internal/tui"
@@ -51,14 +48,7 @@ func (s *tuiSession) finish(runErr error) {
 	}
 	s.runner.Finish(success, runErr, s.executor.TUIInterrupted())
 	s.runner.Stop(success)
-	if !success {
-		if d := strings.TrimSpace(s.runner.Diagnostics()); d != "" {
-			fmt.Fprint(os.Stderr, d)
-		}
-		if !s.executor.TUIInterrupted() {
-			if p := s.runner.LogPath(); p != "" {
-				fmt.Fprintf(os.Stderr, "task: log: %s\n", p)
-			}
-		}
-	}
+	// The final frame is left on screen and shows the log path for failures.
+	// Keep stderr to the task error (printed by main) so logger banners are
+	// not duplicated after the TUI exits.
 }

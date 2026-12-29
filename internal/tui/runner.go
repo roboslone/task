@@ -232,6 +232,22 @@ func (r *Runner) resetFinal() {
 	r.finalized = make(chan struct{})
 }
 
+// Quit quits the UI and restores the terminal without printing a final report.
+// It is used for the third interrupt, mirroring plain mode's forced shutdown.
+func (r *Runner) Quit() {
+	select {
+	case <-r.exited:
+	default:
+		r.prog.Quit()
+		select {
+		case <-r.exited:
+		case <-time.After(2 * time.Second):
+			r.prog.Kill()
+			<-r.exited
+		}
+	}
+}
+
 // Stop quits the UI, closes the per-task log files, and prints the complete
 // plain final report. The report is built by finalize from the RunFinished
 // event; the terminal is cleared first so the report is the last thing on

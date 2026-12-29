@@ -1,34 +1,26 @@
 package task
 
 import (
-	"context"
 	"os"
 	"os/signal"
 	"syscall"
-
-	"github.com/go-task/task/v3/internal/logger"
 )
-
-const maxInterruptSignals = 3
 
 // NOTE(@andreynering): This function intercepts SIGINT and SIGTERM signals
 // so the Task process is not killed immediately and processes running have
-// time to do cleanup work.
-func (e *Executor) InterceptInterruptSignals(cancel context.CancelCauseFunc) {
+// time to do cleanup work. It deliberately does not cancel the run: the first
+// interrupts are reported and the task keeps running, matching upstream plain
+// mode. The third signal forces shutdown.
+func (e *Executor) InterceptInterruptSignals() {
+	w := NewInterruptWatcher(e.Logger)
 	ch := make(chan os.Signal, maxInterruptSignals)
 	signal.Notify(ch, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 
 	go func() {
-		for i := range maxInterruptSignals {
-			sig := <-ch
-
-			if i+1 >= maxInterruptSignals {
-				e.Logger.Errf(logger.Red, "task: Signal received for the third time: %q. Forcing shutdown\n", sig)
+		for sig := range ch {
+			if w.Notify(sig) {
 				os.Exit(1)
 			}
-
-			e.Logger.Outf(logger.Yellow, "task: Signal received: %q\n", sig)
-			cancel(ErrInterrupted)
 		}
 	}()
 }

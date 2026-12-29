@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	stderrors "errors"
 	"fmt"
 	"os"
 	"os/signal"
@@ -28,9 +27,6 @@ import (
 
 func main() {
 	if err := run(); err != nil {
-		if stderrors.Is(err, task.ErrInterrupted) {
-			os.Exit(130)
-		}
 		l := &logger.Logger{
 			Stdout:  os.Stdout,
 			Stderr:  os.Stderr,
@@ -204,8 +200,8 @@ func run() error {
 	specialVars.Set("CLI_OFFLINE", ast.Var{Value: flags.Offline})
 	specialVars.Set("CLI_ASSUME_YES", ast.Var{Value: flags.AssumeYes})
 	e.Taskfile.Vars.ReverseMerge(specialVars, nil)
-	ctx, cancel := context.WithCancelCause(context.Background())
-	defer cancel(context.Canceled)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 
 	// The TUI is opt-in and only for interactive terminals. An explicit --ui rich
 	// without a TTY is an error; an implicit config request falls back to
@@ -238,26 +234,31 @@ func run() error {
 		if err != nil {
 			return err
 		}
-		// finish needs the original run error, not the interrupt sentinel
-		// returned to main.
+		// finish needs the original run error.
 		defer func() { session.finish(runErr) }()
+		interrupts := task.NewInterruptWatcher(e.Logger)
 		session.runner.SetInterruptHandler(func() {
-			e.InterruptTUI()
-			cancel(task.ErrInterrupted)
+			if interrupts.Notify(os.Interrupt) {
+				session.runner.Quit()
+				os.Exit(1)
+			}
 		})
 
-		// SIGTERM/SIGHUP should cancel the run and restore the terminal, not
-		// leave the TUI owning the terminal. (Ctrl-C is handled by the TUI as
-		// a key event so it can cancel through the same context.)
+		// Mirror plain mode: the first interrupts are reported and do not stop
+		// the run; the third forces shutdown. Ctrl-C arrives as a key event;
+		// SIGTERM/SIGHUP/SIGINT from outside use the same counter.
 		sigCh := make(chan os.Signal, 1)
 		signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGINT)
 		go func() {
-			<-sigCh
-			e.InterruptTUI()
-			cancel(task.ErrInterrupted)
+			for sig := range sigCh {
+				if interrupts.Notify(sig) {
+					session.runner.Quit()
+					os.Exit(1)
+				}
+			}
 		}()
 	} else if !flags.Watch {
-		e.InterceptInterruptSignals(cancel)
+		e.InterceptInterruptSignals()
 	}
 
 	if flags.Status {
@@ -265,9 +266,6 @@ func run() error {
 	}
 
 	runErr = e.Run(ctx, calls...)
-	if stderrors.Is(context.Cause(ctx), task.ErrInterrupted) {
-		return task.ErrInterrupted
-	}
 	return runErr
 }
 

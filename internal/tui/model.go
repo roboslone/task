@@ -204,15 +204,15 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-// updateKey handles the only interactive key: Ctrl+C cancels the run. There is
-// deliberately no task selection/navigation, matching buildkit's non-interactive
-// progress view.
+// updateKey handles the only interactive key: Ctrl+C reports an interrupt. The
+// handler applies plain-mode semantics (the first two are reported and the run
+// continues; the third exits 1). There is deliberately no task
+// selection/navigation, matching buildkit's non-interactive progress view.
 func (m *model) updateKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if msg.Keystroke() != "ctrl+c" {
 		return m, nil
 	}
 	if m.onInterrupt != nil && !m.final {
-		m.interrupted = true
 		m.onInterrupt()
 	} else {
 		return m, tea.Quit

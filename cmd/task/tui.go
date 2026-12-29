@@ -22,14 +22,11 @@ type tuiSession struct {
 
 func startTUISession(e *task.Executor, concurrency int, noColor bool) (*tuiSession, error) {
 	logDir := filepath.Join(e.Dir, "logs")
-	commands, delims := tui.TaskCommandMaps(e.Taskfile)
 	r, err := tui.NewRunner(tui.Options{
-		LogDir:       logDir,
-		LogDisplay:   "logs",
-		Concurrency:  concurrency,
-		NoColor:      noColor,
-		TaskCommands: commands,
-		TaskDelims:   delims,
+		LogDir:      logDir,
+		LogDisplay:  "logs",
+		Concurrency: concurrency,
+		NoColor:     noColor,
 	})
 	if err != nil {
 		return nil, err

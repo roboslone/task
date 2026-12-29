@@ -123,8 +123,6 @@ type model struct {
 	interrupted bool
 	failed      string
 
-	commands   map[string][]string
-	delims     map[string]string
 	logDisplay string
 }
 
@@ -142,19 +140,9 @@ func newModel(concurrency int, noColor bool, logPath string) *model {
 	}
 }
 
-// configure attaches the task command lines and the display log directory.
-// It is called by Runner.NewRunner; tests use it to render without a runner.
-func (m *model) configure(commands map[string][]string, delims map[string]string, logDisplay string) {
-	if commands == nil {
-		m.commands = map[string][]string{}
-	} else {
-		m.commands = commands
-	}
-	if delims == nil {
-		m.delims = map[string]string{}
-	} else {
-		m.delims = delims
-	}
+// configure attaches the display log directory. It is called by
+// Runner.NewRunner; tests use it to render without a runner.
+func (m *model) configure(logDisplay string) {
 	m.logDisplay = logDisplay
 }
 
@@ -447,8 +435,8 @@ func (m *model) render() string {
 	return m.renderLive()
 }
 
-// renderLive shows every task row and, for every running task, its command
-// line and recent output. Completed tasks stay visible; output is truncated
+// renderLive shows every task row and, for every running or failed task,
+// its recent output. Completed tasks stay visible; output is truncated
 // per task, never by dropping task rows.
 func (m *model) renderLive() string {
 	for _, budget := range []int{4, 2, 1, 0} {
@@ -462,7 +450,7 @@ func (m *model) renderLive() string {
 	}
 	base := m.liveBaseRows()
 	if len(base) <= m.height-1 {
-		return fitLines(append(base, m.pal.muted.Render("output/commands hidden (terminal too short)")), m.width, m.height)
+		return fitLines(append(base, m.pal.muted.Render("output hidden (terminal too short)")), m.width, m.height)
 	}
 	if len(base) <= m.height {
 		return fitLines(base, m.width, m.height)
@@ -478,11 +466,8 @@ func (m *model) liveLines(budget int) []string {
 	for _, name := range m.order {
 		v := m.tasks[name]
 		lines = append(lines, m.listRow(v))
-		if v.status != statusRunning {
+		if v.status != statusRunning && v.status != statusFailure {
 			continue
-		}
-		if cmd := m.commandLine(v.name); cmd != "" {
-			lines = append(lines, m.pal.muted.Render(cmd))
 		}
 		for _, line := range m.outputLines(v, budget) {
 			lines = append(lines, m.pal.output.Render(line))
@@ -500,16 +485,11 @@ func (m *model) liveBaseRows() []string {
 }
 
 // finalFull renders non-failed tasks in task order followed by failed-task
-// blocks. Command lines are included when they fit; finalCompact drops the
-// non-failed command lines (never task rows) before falling back to a tail.
+// blocks. There are no command/delimiter lines; task names identify tasks.
 func (m *model) renderFinal() string {
 	full := m.finalFull()
 	if len(full) <= m.height {
 		return fitLines(full, m.width, m.height)
-	}
-	compact := m.finalCompact()
-	if len(compact) <= m.height {
-		return fitLines(compact, m.width, m.height)
 	}
 	hidden := len(full) - (m.height - 1)
 	indicator := m.pal.muted.Render(fmt.Sprintf("+%d more above (terminal too short)", hidden))
@@ -519,29 +499,6 @@ func (m *model) renderFinal() string {
 
 func (m *model) finalFull() []string {
 	lines := make([]string, 0, len(m.order)*2)
-	for _, name := range m.order {
-		v := m.tasks[name]
-		if v.status == statusFailure {
-			continue
-		}
-		lines = append(lines, m.listRow(v))
-		lines = append(lines, m.commandLines(name)...)
-	}
-	for _, name := range m.order {
-		v := m.tasks[name]
-		if v.status != statusFailure {
-			continue
-		}
-		lines = append(lines, m.failureBlock(v)...)
-	}
-	if m.interrupted {
-		lines = append(lines, m.pal.muted.Render("interrupted"))
-	}
-	return lines
-}
-
-func (m *model) finalCompact() []string {
-	lines := make([]string, 0, len(m.order))
 	for _, name := range m.order {
 		v := m.tasks[name]
 		if v.status == statusFailure {
@@ -566,9 +523,6 @@ const finalOutputLines = 6
 
 func (m *model) failureBlock(v *taskView) []string {
 	lines := []string{m.listRow(v)}
-	if cmd := m.commandLine(v.name); cmd != "" {
-		lines = append(lines, m.pal.muted.Render(cmd))
-	}
 	if v.err != "" {
 		lines = append(lines, m.pal.white.Render("error: "+truncate(v.err, m.width)))
 	}
@@ -580,86 +534,6 @@ func (m *model) failureBlock(v *taskView) []string {
 		if p := m.logPathFor(v.name); p != "" {
 			lines = append(lines, m.pal.white.Render("log: "+p))
 		}
-	}
-	return lines
-}
-
-func (m *model) commandLine(name string) string {
-	cmds := m.commands[name]
-	if len(cmds) == 0 {
-		return ""
-	}
-	delim := m.delims[name]
-	if delim == "" {
-		delim = "&&"
-	}
-	if len(cmds) == 1 {
-		return cmds[0]
-	}
-	return strings.Join(cmds, " "+delim+" ")
-}
-
-func (m *model) commandLines(name string) []string {
-	cmd := m.commandLine(name)
-	if cmd == "" {
-		return nil
-	}
-	return m.wrapStyled(cmd, m.width, m.pal.muted)
-}
-
-// wrapStyled wraps display text at width, indenting continuation lines by two
-// spaces. Command lines use it so arguments are never truncated with "...".
-func (m *model) wrapStyled(s string, width int, style lipgloss.Style) []string {
-	if width <= 0 {
-		return []string{style.Render(s)}
-	}
-	var lines []string
-	first := true
-	for s != "" {
-		if runewidth.StringWidth(s) <= width {
-			lines = append(lines, style.Render(s))
-			break
-		}
-		limit := width
-		if !first {
-			limit = width - 2
-		}
-		cut := -1
-		w := 0
-		for i, r := range s {
-			rw := runewidth.RuneWidth(r)
-			if w+rw > limit {
-				break
-			}
-			w += rw
-			if r == ' ' {
-				cut = i
-			}
-		}
-		if cut <= 0 {
-			w = 0
-			cut = 0
-			for i, r := range s {
-				rw := runewidth.RuneWidth(r)
-				if w+rw > limit {
-					break
-				}
-				w += rw
-				cut = i + utf8.RuneLen(r)
-			}
-		}
-		if cut <= 0 {
-			lines = append(lines, style.Render(s))
-			break
-		}
-		line := strings.TrimSpace(s[:cut])
-		if first {
-			lines = append(lines, style.Render(line))
-			first = false
-		} else {
-			lines = append(lines, style.Render("  "+line))
-		}
-		s = strings.TrimSpace(s[cut:])
 	}
 	return lines
 }

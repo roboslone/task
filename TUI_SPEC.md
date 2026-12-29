@@ -1,7 +1,7 @@
 # TUI Renderer — Fix Spec
 
 Base: `b83cfd32` (branch `tui-renderer`)
-Status: spec only; no code changes in this session. User answered the open questions; this supersedes the provisional closed decisions.
+Status: implementation on tui-renderer; decisions below supersede the provisional closed decisions.
 
 ## Confirmed issues to fix
 
@@ -17,13 +17,13 @@ Status: spec only; no code changes in this session. User answered the open quest
 
 ### 5. One row per task; no cmd/instruction/args; no sub-step timings
 - Current: task names/timings only; no step/command information.
-- Required (progress rendering only; task core unchanged): if a task has multiple steps/commands, render them as a single logical step with the appropriate delimiter (`&&` or `;`), not separate step headers. The task title stays the same during progress and on the final report. The step command text should be visible in the delimited single step. No per-step timings (per-task timing is fine). If task does not expose the step commands, the renderer can read them from the task definition/Taskfile at the rendering boundary; do not change task core.
-- Acceptance: a multi-command task shows the commands joined by the delimiter as one logical step; task title unchanged live/final; no per-step durations.
+- Required: do not render step commands or delimiters (`&&`/`;`). Task names identify tasks; task title stays the same live/final; no per-step timings (per-task timing is fine). No task-core changes.
+- Acceptance: a multi-command task shows no command/delimiter text in live/final; only the task name/status/timing (and output where the report shows it); test.
 
 ### 6. Live output shows only the single most recent active task (biggest issue)
 - Current: one active task's output; other concurrent running tasks hidden.
-- Required: show output for all running/active tasks (buildkit live behavior), clearly labeled/prefixed per task/step; do not hide other concurrent tasks' output. Completed tasks' output remains accessible via logs/final, not necessarily all at once. Define layout: per-task output sections or interleaved prefixed lines. When a task finishes, its output remains visible/accessible and the active set updates; no single-active fallback. Terminal height: viewport/scroll; no silent dropping.
-- Acceptance: two or more concurrent tasks producing output both appear in the live view, labeled; a finishing task's output remains accessible; no "only active" behavior; test.
+- Required: show output for all running/active tasks (buildkit live behavior), clearly labeled/prefixed per task/step; do not hide other concurrent tasks' output. While the run also has failed tasks, those failed tasks must be visible in live with a red title and truncated gray output, using the same per-task layout as running tasks. Completed tasks' output remains accessible via logs/final, not necessarily all at once. Define layout: per-task output sections or interleaved prefixed lines. When a task finishes, its output remains visible/accessible and the active set updates; no single-active fallback. When all tasks finish, the final renders fail blocks with a red title and white output. Terminal height: viewport/scroll; no silent dropping.
+- Acceptance: two or more concurrent tasks producing output both appear in the live view, labeled; a finishing task's output remains accessible; a failed task visible alongside a running task shows a red title and truncated gray output; the final fail block shows a red title and white output; no "only active" behavior; test.
 
 ### 8. Failure final shows only `✗`/duration/log path; missing error/output
 - Current: final list + log path; no failing task error/output.
@@ -52,14 +52,15 @@ Status: spec only; no code changes in this session. User answered the open quest
 
 ## Data/model changes needed
 
-- No task-core changes. The renderer needs what task reports: all task statuses/outcomes (including skipped/cancelled), step command text for the delimited single-step display, failure output/truncation/log path. If task does not expose step commands, read them from the task definition/Taskfile at the rendering boundary; if it does not expose reasons, show status only. Identify the existing `taskevents`/runner surface before adding anything.
-- Current model: `taskView` has lines/partial/status/start/end/failed; extend for colors/truncated failure blocks/step delimiter rendering as needed, without task-core changes.
+- No task-core changes. The renderer needs what task reports: all task statuses/outcomes (including skipped/cancelled), failed live output/truncated output, and failure output/truncation/log path. If task does not expose reasons, show status only. Identify the existing `taskevents`/runner surface before adding anything.
+- Current model: `taskView` has lines/partial/status/start/end/failed; extend for colors, failed live output, and truncated failure blocks, without task-core changes.
 
 ## Acceptance / tests
 
 - Large terminal, 10–20 tasks including fast/slow/concurrent deps/failures → final shows all in task internal order; failed tasks under successful/skipped/etc; no drops; count matches.
 - Two or more concurrent tasks producing output → live shows both labeled; no single-active; finishing output accessible.
-- Multi-command task → commands rendered as one delimited logical step (`&&`/`;`), task title unchanged live/final; no per-step timings.
+- Multi-command task → no command/delimiter rendering; task name/status/timing only; no per-step timings.
+- Live failure coexistence → failed task visible with running tasks (red title/truncated gray output); final fail block red title/white output; test.
 - Failure final → failed tasks under successful/skipped/etc; red title+timing; truncated output; optional log path if truncated; failure block/output/error white; multiple failures distinguishable; internal order.
 - Cancelled/skipped → shown with statuses; reasons only if task provides; no task-core changes; no hidden tasks.
 - Colors: exact palette; indicators match title; failure block white; live gray; no whole-row mute.
@@ -71,13 +72,15 @@ Status: spec only; no code changes in this session. User answered the open quest
 - No task-core changes; only progress rendering.
 - Do not change: order (#3), per-task timing/per-step timings (#4), output tail cap (#7), success logs (#10).
 - No `website/src/latest/*` edits; use `website/src/next/*` if docs are needed. Branch `tui-renderer`; build/test. `TODO.md` is untracked.
-- Spec only; no code changes in this session.
+- Implementation on tui-renderer; branch; build/test.
 
 ## User decisions (answered)
 
 1. **Buildkit mode:** default TTY live progress view only; plain not used.
 2. **Stop-on-failure:** irrelevant for `task`; task executes whatever it can, then reports failures; no task-core changes; TUI renders task outcomes.
-3. **Multi-step:** progress rendering only; multiple steps rendered as one logical step with delimiter (`&&` or `;`); task title unchanged live/final; no per-step headers/timings.
+3. **Multi-step:** no step command/delimiter rendering; task names identify tasks; task title unchanged live/final; no per-step headers/timings.
 4. **Failure final:** failed tasks under successful/skipped/etc; red title+timing; truncated output; optional log location if truncated; order doesn't matter, use task internal order; failure block/error white (see 6).
 5. **Cancellation:** task internals unchanged; TUI renders task statuses/outcomes; reasons only if task provides; no task changes. My earlier "plumb/derive reasons" requirement was based on an assumption and is retracted; no task changes needed. If task does not provide reasons, show status only.
 6. **Colors:** up-to-date/cached cyan; cancelled red; otherwise completed blue, running default/white, failed red, skipped gray/dim; indicators match title; failure block/error white.
+7. **No command rendering:** step commands and `&&`/`;` delimiters are not rendered; task names identify tasks.
+8. **Live failures:** while the run has running tasks, failed tasks are visible in live with red titles and truncated gray output; when all tasks finish, final fail blocks have red titles and white output.

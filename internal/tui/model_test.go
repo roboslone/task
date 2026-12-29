@@ -16,7 +16,7 @@ func newTestModel() *model {
 	m := newModel(1, false, "")
 	m.width, m.height = 100, 40
 	m.startTime = time.Now()
-	m.configure(map[string][]string{}, map[string]string{}, "logs")
+	m.configure("logs")
 	return m
 }
 

@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/go-task/task/v3/internal/taskevents"
-	"github.com/go-task/task/v3/taskfile/ast"
 )
 
 func TestLiveAndFinalKeepAllTasksWithLongOutput(t *testing.T) {
@@ -15,12 +14,8 @@ func TestLiveAndFinalKeepAllTasksWithLongOutput(t *testing.T) {
 	m := newTestModel()
 	m.height = 40
 	now := time.Now()
-	commands := make(map[string][]string, n)
-	delims := make(map[string]string, n)
 	for i := 1; i <= n; i++ {
 		name := fmt.Sprintf("q%d", i)
-		commands[name] = []string{fmt.Sprintf("echo %s", name)}
-		delims[name] = "&&"
 		if i == 1 {
 			m.apply(taskevents.Event{Kind: taskevents.TaskStart, Task: name, Status: taskevents.StatusRunning, StartTime: now.Add(-2 * time.Second)})
 			for j := 0; j < 20; j++ {
@@ -31,7 +26,7 @@ func TestLiveAndFinalKeepAllTasksWithLongOutput(t *testing.T) {
 			m.apply(taskevents.Event{Kind: taskevents.TaskSuccess, Task: name, EndTime: now})
 		}
 	}
-	m.configure(commands, delims, "logs")
+	m.configure("logs")
 
 	live := stripANSI(m.render())
 	for i := 1; i <= n; i++ {
@@ -62,14 +57,7 @@ func TestFinalFailureBlocksUnderSuccessfulTasks(t *testing.T) {
 	m := newTestModel()
 	m.height = 100
 	now := time.Now()
-	m.configure(
-		map[string][]string{
-			"build": {"echo building", "echo built"},
-			"ok":    {"echo ok"},
-		},
-		map[string]string{"build": "&&", "ok": "&&"},
-		"logs",
-	)
+	m.configure("logs")
 	m.apply(taskevents.Event{Kind: taskevents.TaskStart, Task: "build", Status: taskevents.StatusRunning, StartTime: now})
 	for i := 0; i < 10; i++ {
 		m.apply(taskevents.Event{Kind: taskevents.StepOutput, Task: "build", Step: "build#0", Stream: "out", Data: fmt.Sprintf("line %d\n", i)})
@@ -87,10 +75,13 @@ func TestFinalFailureBlocksUnderSuccessfulTasks(t *testing.T) {
 	if okIdx < 0 || failIdx < 0 || okIdx > failIdx {
 		t.Errorf("failed block should follow successful tasks:\n%s", out)
 	}
-	for _, want := range []string{"echo building && echo built", "boom", "line 9", "logs/build.log"} {
+	for _, want := range []string{"boom", "line 9", "logs/build.log"} {
 		if !strings.Contains(plain, want) {
 			t.Errorf("missing %q in final failure block:\n%s", want, out)
 		}
+	}
+	if strings.Contains(plain, "echo building") {
+		t.Errorf("task command should not be rendered in final:\n%s", out)
 	}
 	if strings.Contains(plain, "line 0\n") {
 		t.Errorf("expected truncated failure output, got line 0:\n%s", out)
@@ -101,15 +92,7 @@ func TestFinalMultipleFailureBlocks(t *testing.T) {
 	m := newTestModel()
 	m.height = 100
 	now := time.Now()
-	m.configure(
-		map[string][]string{
-			"ok":     {"echo ok"},
-			"fail-1": {"echo one"},
-			"fail-2": {"echo two"},
-		},
-		map[string]string{"ok": "&&", "fail-1": "&&", "fail-2": "&&"},
-		"logs",
-	)
+	m.configure("logs")
 	m.apply(taskevents.Event{Kind: taskevents.TaskStart, Task: "ok", Status: taskevents.StatusRunning, StartTime: now})
 	m.apply(taskevents.Event{Kind: taskevents.TaskSuccess, Task: "ok", EndTime: now})
 	for _, tc := range []struct {
@@ -146,11 +129,7 @@ func TestFinalFailureNoLogWhenOutputComplete(t *testing.T) {
 	m := newTestModel()
 	m.height = 100
 	now := time.Now()
-	m.configure(
-		map[string][]string{"build": {"echo one", "echo two"}},
-		map[string]string{"build": "&&"},
-		"logs",
-	)
+	m.configure("logs")
 	m.apply(taskevents.Event{Kind: taskevents.TaskStart, Task: "build", Status: taskevents.StatusRunning, StartTime: now})
 	m.apply(taskevents.Event{Kind: taskevents.StepOutput, Task: "build", Step: "build#0", Stream: "out", Data: "one\ntwo\n"})
 	m.apply(taskevents.Event{Kind: taskevents.TaskFailure, Task: "build", Error: "boom", EndTime: now})
@@ -173,7 +152,7 @@ func TestCancelledSkippedShownInFinal(t *testing.T) {
 	m := newTestModel()
 	m.height = 100
 	now := time.Now()
-	m.configure(map[string][]string{}, map[string]string{}, "logs")
+	m.configure("logs")
 	m.apply(taskevents.Event{Kind: taskevents.TaskStart, Task: "ok", Status: taskevents.StatusRunning, StartTime: now})
 	m.apply(taskevents.Event{Kind: taskevents.TaskSuccess, Task: "ok", EndTime: now})
 	m.apply(taskevents.Event{Kind: taskevents.TaskStart, Task: "skip", Status: taskevents.StatusRunning, StartTime: now})
@@ -218,7 +197,7 @@ func TestLiveTruncatesOutputWithIndicator(t *testing.T) {
 			m.apply(taskevents.Event{Kind: taskevents.StepOutput, Task: name, Step: name + "#0", Stream: "out", Data: fmt.Sprintf("%s %d\n", name, j)})
 		}
 	}
-	m.configure(map[string][]string{}, map[string]string{}, "logs")
+	m.configure("logs")
 	out := stripANSI(m.render())
 	t.Logf("\n%s", out)
 	for _, name := range []string{"a", "b", "c"} {
@@ -234,88 +213,34 @@ func TestLiveTruncatesOutputWithIndicator(t *testing.T) {
 	}
 }
 
-func TestTaskStepCommandsDelimitedInLiveAndFinal(t *testing.T) {
+func TestTaskCommandsNotRendered(t *testing.T) {
 	m := newTestModel()
 	m.height = 100
 	now := time.Now()
-	m.configure(
-		map[string][]string{"build": {"echo one", "echo two"}},
-		map[string]string{"build": "&&"},
-		"logs",
-	)
+	m.configure("logs")
 	m.apply(taskevents.Event{Kind: taskevents.TaskStart, Task: "build", Status: taskevents.StatusRunning, StartTime: now})
 	m.apply(taskevents.Event{Kind: taskevents.StepOutput, Task: "build", Step: "build#0", Stream: "out", Data: "hello\n"})
 	live := stripANSI(m.render())
 	t.Logf("\nlive:\n%s", live)
-	if !strings.Contains(live, "echo one && echo two") {
-		t.Errorf("missing delimited step command in live view:\n%s", live)
+	for _, forbidden := range []string{"echo one", "echo two", "&&", "; echo"} {
+		if strings.Contains(live, forbidden) {
+			t.Errorf("task command/delimiter %q rendered in live:\n%s", forbidden, live)
+		}
 	}
-	if !strings.Contains(live, "hello") {
-		t.Errorf("missing live output in:\n%s", live)
+	if !strings.Contains(live, "build") || !strings.Contains(live, "hello") {
+		t.Errorf("missing task/output in live:\n%s", live)
 	}
 	m.apply(taskevents.Event{Kind: taskevents.TaskSuccess, Task: "build", EndTime: now})
 	m.apply(taskevents.Event{Kind: taskevents.RunFinished, Success: true})
 	final := stripANSI(m.render())
 	t.Logf("\nfinal:\n%s", final)
-	if !strings.Contains(final, "echo one && echo two") {
-		t.Errorf("missing delimited step command in final view:\n%s", final)
+	for _, forbidden := range []string{"echo one", "echo two", "&&", "; echo"} {
+		if strings.Contains(final, forbidden) {
+			t.Errorf("task command/delimiter %q rendered in final:\n%s", forbidden, final)
+		}
 	}
 	if !strings.Contains(final, "build") {
 		t.Errorf("missing task title in final view:\n%s", final)
-	}
-}
-
-func TestTaskStepCommandsSemicolonDelimiter(t *testing.T) {
-	m := newTestModel()
-	m.height = 100
-	now := time.Now()
-	m.configure(
-		map[string][]string{"build": {"echo one", "echo two"}},
-		map[string]string{"build": ";"},
-		"logs",
-	)
-	m.apply(taskevents.Event{Kind: taskevents.TaskStart, Task: "build", Status: taskevents.StatusRunning, StartTime: now})
-	m.apply(taskevents.Event{Kind: taskevents.TaskSuccess, Task: "build", EndTime: now})
-	m.apply(taskevents.Event{Kind: taskevents.RunFinished, Success: true})
-	out := stripANSI(m.render())
-	t.Logf("\n%s", out)
-	if !strings.Contains(out, "echo one ; echo two") {
-		t.Errorf("missing semicolon-delimited step command in final view:\n%s", out)
-	}
-}
-
-func TestTaskCommandMaps(t *testing.T) {
-	tf := &ast.Taskfile{Tasks: ast.NewTasks(
-		&ast.TaskElement{Key: "build", Value: &ast.Task{Task: "build", Cmds: []*ast.Cmd{
-			{Cmd: "echo one"},
-			{Cmd: "echo two"},
-		}}},
-		&ast.TaskElement{Key: "lenient", Value: &ast.Task{Task: "lenient", Cmds: []*ast.Cmd{
-			{Cmd: "echo one"},
-			{Cmd: "echo two", IgnoreError: true},
-		}}},
-		&ast.TaskElement{Key: "call", Value: &ast.Task{Task: "call", Cmds: []*ast.Cmd{
-			{Task: "build"},
-		}}},
-	)}
-	commands, delims := TaskCommandMaps(tf)
-	if got := strings.Join(commands["build"], "|"); got != "echo one|echo two" {
-		t.Errorf("build commands = %q", commands["build"])
-	}
-	if delims["build"] != "&&" {
-		t.Errorf("build delimiter = %q, want &&", delims["build"])
-	}
-	if got := strings.Join(commands["lenient"], "|"); got != "echo one|echo two" {
-		t.Errorf("lenient commands = %q", commands["lenient"])
-	}
-	if delims["lenient"] != ";" {
-		t.Errorf("lenient delimiter = %q, want ;", delims["lenient"])
-	}
-	if got := strings.Join(commands["call"], "|"); got != "build" {
-		t.Errorf("call commands = %q", commands["call"])
-	}
-	if delims["call"] != "&&" {
-		t.Errorf("call delimiter = %q, want &&", delims["call"])
 	}
 }
 
@@ -338,15 +263,64 @@ func TestPaletteRoles(t *testing.T) {
 	}
 }
 
+func TestLiveFailedTaskShowsRedOutputWhileRunning(t *testing.T) {
+	m := newTestModel()
+	m.height = 100
+	now := time.Now()
+	m.configure("logs")
+	m.apply(taskevents.Event{Kind: taskevents.TaskStart, Task: "bad", Status: taskevents.StatusRunning, StartTime: now})
+	for j := 0; j < 10; j++ {
+		m.apply(taskevents.Event{Kind: taskevents.StepOutput, Task: "bad", Step: "bad#0", Stream: "out", Data: fmt.Sprintf("bad line %d\n", j)})
+	}
+	m.apply(taskevents.Event{Kind: taskevents.TaskFailure, Task: "bad", Error: "boom", EndTime: now})
+	m.apply(taskevents.Event{Kind: taskevents.TaskStart, Task: "slow", Status: taskevents.StatusRunning, StartTime: now})
+	m.apply(taskevents.Event{Kind: taskevents.StepOutput, Task: "slow", Step: "slow#0", Stream: "out", Data: "slow output\n"})
+
+	live := m.render()
+	plain := stripANSI(live)
+	t.Logf("\nlive:\n%s", live)
+	for _, name := range []string{"bad", "slow"} {
+		if !strings.Contains(plain, name) {
+			t.Errorf("missing task %s from live view:\n%s", name, live)
+		}
+	}
+	if !strings.Contains(live, m.pal.failure.Render("bad")) {
+		t.Errorf("failed task title should be red in live view:\n%s", live)
+	}
+	if !strings.Contains(live, m.pal.output.Render("bad line 9")) {
+		t.Errorf("failed task output should be gray in live view:\n%s", live)
+	}
+	if strings.Contains(plain, "bad line 0\n") {
+		t.Errorf("failed task output should be truncated in live view:\n%s", live)
+	}
+	if !strings.Contains(live, m.pal.output.Render("slow output")) {
+		t.Errorf("running task output should be gray in live view:\n%s", live)
+	}
+
+	m.apply(taskevents.Event{Kind: taskevents.TaskSuccess, Task: "slow", EndTime: now})
+	m.apply(taskevents.Event{Kind: taskevents.RunFinished, Success: false})
+	final := m.render()
+	plainFinal := stripANSI(final)
+	t.Logf("\nfinal:\n%s", final)
+	if !strings.Contains(final, m.pal.failure.Render("bad")) {
+		t.Errorf("failed task title should be red in final view:\n%s", final)
+	}
+	if !strings.Contains(final, m.pal.white.Render("bad line 9")) {
+		t.Errorf("failed task output should be white in final fail block:\n%s", final)
+	}
+	if strings.Contains(final, m.pal.output.Render("bad line 9")) {
+		t.Errorf("failed task output should not be gray in final view:\n%s", final)
+	}
+	if !strings.Contains(plainFinal, "logs/bad.log") {
+		t.Errorf("expected log path for truncated failed output in:\n%s", final)
+	}
+}
+
 func TestLiveOutputAndFinalColors(t *testing.T) {
 	now := time.Now()
 	m := newTestModel()
 	m.height = 100
-	m.configure(
-		map[string][]string{"ok": {"echo ok"}, "bad": {"echo bad"}},
-		map[string]string{"ok": "&&", "bad": "&&"},
-		"logs",
-	)
+	m.configure("logs")
 	m.apply(taskevents.Event{Kind: taskevents.TaskStart, Task: "ok", Status: taskevents.StatusRunning, StartTime: now})
 	m.apply(taskevents.Event{Kind: taskevents.TaskSuccess, Task: "ok", EndTime: now})
 	m.apply(taskevents.Event{Kind: taskevents.TaskStart, Task: "bad", Status: taskevents.StatusRunning, StartTime: now})
@@ -366,21 +340,20 @@ func TestLiveOutputAndFinalColors(t *testing.T) {
 	if !strings.Contains(final, m.pal.white.Render("error: boom")) {
 		t.Errorf("failure error should be white in:\n%s", final)
 	}
+	if strings.Contains(final, "echo bad") {
+		t.Errorf("task command should not be rendered in final:\n%s", final)
+	}
 
 	run := newTestModel()
 	run.height = 100
-	run.configure(
-		map[string][]string{"run": {"echo one", "echo two"}},
-		map[string]string{"run": "&&"},
-		"logs",
-	)
+	run.configure("logs")
 	run.apply(taskevents.Event{Kind: taskevents.TaskStart, Task: "run", Status: taskevents.StatusRunning, StartTime: now})
 	run.apply(taskevents.Event{Kind: taskevents.StepOutput, Task: "run", Step: "run#0", Stream: "out", Data: "live output\n"})
 	live := run.render()
-	if !strings.Contains(live, m.pal.output.Render("live output")) {
+	if !strings.Contains(live, run.pal.output.Render("live output")) {
 		t.Errorf("live output should be gray in:\n%s", live)
 	}
-	if !strings.Contains(live, run.pal.muted.Render("echo one && echo two")) {
-		t.Errorf("live step command should be muted in:\n%s", live)
+	if strings.Contains(live, "echo one") || strings.Contains(live, "echo two") {
+		t.Errorf("task command should not be rendered in live:\n%s", live)
 	}
 }

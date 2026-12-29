@@ -104,10 +104,6 @@ type Options struct {
 	LogDisplay  string
 	Concurrency int
 	NoColor     bool
-	// TaskCommands/TaskDelims are read-only views of the Taskfile used by the
-	// renderer to show each task's steps as one delimited logical step.
-	TaskCommands map[string][]string
-	TaskDelims   map[string]string
 }
 
 // Runner is the TUI front-end and the command capture installed on the
@@ -162,7 +158,7 @@ func NewRunner(opts Options) (*Runner, error) {
 	}
 	r.model = newModel(opts.Concurrency, opts.NoColor, "")
 	r.model.dropped = &r.dropped
-	r.model.configure(opts.TaskCommands, opts.TaskDelims, opts.LogDisplay)
+	r.model.configure(opts.LogDisplay)
 	r.prog = tea.NewProgram(r.model,
 		tea.WithInput(os.Stdin),
 		tea.WithOutput(os.Stdout),

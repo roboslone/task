@@ -88,9 +88,6 @@ func newPalette(noColor bool) palette {
 type model struct {
 	tasks         map[string]*taskView
 	order         []string
-	selected      int
-	detailOff     int
-	follow        bool
 	width, height int
 
 	startTime   time.Time
@@ -117,9 +114,6 @@ type model struct {
 func newModel(concurrency int, noColor bool, logPath string) *model {
 	return &model{
 		tasks:       make(map[string]*taskView),
-		follow:      true,
-		selected:    0,
-		detailOff:   0,
 		concurrency: concurrency,
 		noColor:     noColor,
 		pal:         newPalette(noColor),
@@ -174,7 +168,6 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, cmd
 	case fallbackMsg:
-		m.follow = false
 		return m, tea.Quit
 	case stopwatch.TickMsg:
 		var cmds []tea.Cmd
@@ -204,62 +197,20 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+// updateKey handles the only interactive key: Ctrl+C cancels the run. There is
+// deliberately no task selection/navigation, matching buildkit's non-interactive
+// progress view.
 func (m *model) updateKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
-	switch msg.Keystroke() {
-	case "up", "k":
-		m.move(-1)
-	case "down", "j":
-		m.move(1)
-	case "pgup":
-		m.detailOff += 5
-	case "pgdown":
-		m.detailOff = max(0, m.detailOff-5)
-	case "g":
-		m.selected = 0
-		m.detailOff = 0
-	case "G":
-		m.selected = max(0, len(m.order)-1)
-		m.detailOff = 0
-	case "f":
-		m.follow = !m.follow
-		if m.follow {
-			if len(m.order) > 0 {
-				m.selectTask(m.order[len(m.order)-1])
-			}
-		}
-	case "ctrl+c", "q":
-		if m.onInterrupt != nil && !m.final {
-			m.interrupted = true
-			m.onInterrupt()
-		} else {
-			return m, tea.Quit
-		}
+	if msg.Keystroke() != "ctrl+c" {
+		return m, nil
+	}
+	if m.onInterrupt != nil && !m.final {
+		m.interrupted = true
+		m.onInterrupt()
+	} else {
+		return m, tea.Quit
 	}
 	return m, nil
-}
-
-func (m *model) move(delta int) {
-	if len(m.order) == 0 {
-		return
-	}
-	m.selected = clamp(m.selected+delta, 0, len(m.order)-1)
-	m.detailOff = 0
-	m.follow = false
-}
-
-func (m *model) selectTask(name string) {
-	if i := m.index(name); i >= 0 {
-		m.selected = i
-	}
-}
-
-func (m *model) index(name string) int {
-	for i, n := range m.order {
-		if n == name {
-			return i
-		}
-	}
-	return -1
 }
 
 func (m *model) apply(ev taskevents.Event) tea.Cmd {
@@ -268,9 +219,7 @@ func (m *model) apply(ev taskevents.Event) tea.Cmd {
 		m.tasks = make(map[string]*taskView)
 		m.order = nil
 		m.lastOut = make(map[string]time.Time)
-		m.selected = 0
-		m.detailOff = 0
-		m.follow = true
+		m.failed = ""
 		m.final = false
 		m.success = false
 		m.runErr = ""
@@ -298,16 +247,6 @@ func (m *model) apply(ev taskevents.Event) tea.Cmd {
 		if ev.LogPath != "" {
 			m.logPath = ev.LogPath
 		}
-		// Show the failure (or the last task) in the detail pane.
-		if !ev.Success {
-			if m.failed != "" {
-				m.selectTask(m.failed)
-			} else if len(m.order) > 0 {
-				m.selectTask(m.order[len(m.order)-1])
-			}
-		} else if len(m.order) > 0 {
-			m.selectTask(m.order[len(m.order)-1])
-		}
 	case taskevents.TaskStart:
 		v := m.task(ev.Task)
 		v.status = statusRunning
@@ -315,9 +254,6 @@ func (m *model) apply(ev taskevents.Event) tea.Cmd {
 			v.start = ev.StartTime
 		} else {
 			v.start = time.Now()
-		}
-		if m.follow {
-			m.selectTask(ev.Task)
 		}
 		v.clk = stopwatch.New(stopwatch.WithInterval(250 * time.Millisecond))
 		return v.clk.Start()
@@ -336,8 +272,6 @@ func (m *model) apply(ev taskevents.Event) tea.Cmd {
 		v.exitCode = ev.ExitCode
 		v.err = ev.Error
 		m.failed = ev.Task
-		m.selectTask(ev.Task)
-		m.follow = false
 	case taskevents.TaskSkipped, taskevents.TaskUpToDate, taskevents.TaskCancelled:
 		v := m.task(ev.Task)
 		switch ev.Kind {
@@ -461,15 +395,6 @@ func stepSuffix(err string) string {
 }
 
 // clamp is a small helper to keep the model logic readable.
-func clamp(v, lo, hi int) int {
-	if v < lo {
-		return lo
-	}
-	if v > hi {
-		return hi
-	}
-	return v
-}
 
 // ---------------------------------------------------------------------------
 // Rendering
@@ -489,9 +414,8 @@ func (m *model) render() string {
 	return m.renderLive()
 }
 
-// renderLive shows the task list with live timings and recent output. While
-// tasks run, the pane shows the chronological output of all tasks; once one
-// is selected (or after a failure), it shows that task's output instead.
+// renderLive shows the task list with live timings and the active task's
+// output (or the failed task after a failure).
 func (m *model) renderLive() string {
 	rows := make([]string, 0, len(m.order))
 	for _, name := range m.order {
@@ -541,34 +465,28 @@ func (m *model) renderLive() string {
 	return fitLines(lines, m.width, m.height)
 }
 
-// outputPane returns the pane header and the lines to show. In follow mode it
-// shows only the active running task's output (the one that most recently
-// produced output); otherwise it shows the selected task's output. Parallel
-// tasks therefore don't turn into a wall of mixed output.
+// outputPane returns the pane header and the lines to show. It shows the
+// active running task's output (the one that most recently produced output),
+// or the failed task after a failure. Parallel tasks therefore don't turn
+// into a wall of mixed output.
 func (m *model) outputPane() (string, []string) {
-	if m.follow {
-		v := m.activeTask()
-		if v == nil {
-			if len(m.order) == 0 {
-				return "output", nil
-			}
-			v = m.tasks[m.order[len(m.order)-1]]
+	v := m.activeTask()
+	if m.failed != "" {
+		if f, ok := m.tasks[m.failed]; ok {
+			v = f
 		}
-		body := m.taskBody(v)
-		if len(body) == 0 {
-			body = []string{m.pal.muted.Render("waiting for output…")}
-		}
-		return "output · " + v.name, body
 	}
-	if m.selected >= 0 && m.selected < len(m.order) {
-		v := m.tasks[m.order[m.selected]]
-		body := m.taskBody(v)
-		if len(body) == 0 {
-			body = []string{m.pal.muted.Render("waiting for output…")}
+	if v == nil {
+		if len(m.order) == 0 {
+			return "output", nil
 		}
-		return "output · " + v.name, body
+		v = m.tasks[m.order[len(m.order)-1]]
 	}
-	return "output", nil
+	body := m.taskBody(v)
+	if len(body) == 0 {
+		body = []string{m.pal.muted.Render("waiting for output…")}
+	}
+	return "output · " + v.name, body
 }
 
 // activeTask returns the running task that most recently produced output,

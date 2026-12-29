@@ -111,6 +111,7 @@ type model struct {
 	startTime   time.Time
 	finishedAt  time.Time
 	final       bool
+	finalText   string
 	success     bool
 	keepLog     bool
 	runErr      string
@@ -129,6 +130,7 @@ type model struct {
 	failed      string
 
 	logDisplay string
+	logDir     string
 }
 
 func newModel(concurrency int, noColor bool, logPath string) *model {
@@ -428,7 +430,15 @@ func (m *model) render() string {
 		return ""
 	}
 	if m.final {
-		return m.renderFinal()
+		if m.finalText != "" {
+			// The Runner builds the complete report before quitting and copies
+			// it here; the alternate-screen frame then matches what Stop prints
+			// on the normal screen.
+			return m.finalText
+		}
+		// Direct model use (or a frame rendered before the Runner publishes
+		// the report): build it from the log directory.
+		return m.finalReportColor(m.logDir)
 	}
 	return m.renderLive()
 }
@@ -478,57 +488,6 @@ func (m *model) liveBaseRows() []string {
 	lines := make([]string, 0, len(m.order))
 	for _, name := range m.order {
 		lines = append(lines, m.listRow(m.tasks[name]))
-	}
-	return lines
-}
-
-// renderFinal renders the complete final frame: every task in internal order,
-// followed by failure blocks. It never summarizes or drops tasks because the
-// terminal is short. The plain report printed after the TUI exits is
-// finalReport; it also includes output beyond the in-memory cap by reading the
-// per-task logs.
-func (m *model) renderFinal() string {
-	return strings.Join(m.finalFull(), "\n")
-}
-
-func (m *model) finalFull() []string {
-	lines := make([]string, 0, len(m.order)*2)
-	for _, name := range m.order {
-		v := m.tasks[name]
-		if v == nil {
-			continue
-		}
-		if v.status == statusFailure {
-			continue
-		}
-		lines = append(lines, m.listRow(v))
-	}
-	for _, name := range m.order {
-		v := m.tasks[name]
-		if v == nil || v.status != statusFailure {
-			continue
-		}
-		lines = append(lines, m.failureBlock(v)...)
-	}
-	if m.interrupted {
-		lines = append(lines, m.pal.muted.Render("interrupted"))
-	}
-	return lines
-}
-
-func (m *model) failureBlock(v *taskView) []string {
-	lines := []string{m.listRow(v)}
-	if v.err != "" {
-		lines = append(lines, m.pal.white.Render("error: "+truncate(v.err, m.width)))
-	}
-	for _, line := range m.allOutputLines(v) {
-		lines = append(lines, m.pal.white.Render(line))
-	}
-	if v.outputTruncated {
-		// The in-memory tail is capped; the log holds the rest.
-		if p := m.logPathFor(v.name); p != "" {
-			lines = append(lines, m.pal.white.Render("log: "+p))
-		}
 	}
 	return lines
 }
@@ -592,8 +551,12 @@ func (m *model) finalReportLines(logDir string, styled bool) []string {
 		lines, ok := m.logOutputLines(v, logDir)
 		if !ok {
 			lines = m.allOutputLines(v)
-			if p := m.logPathFor(v.name); p != "" {
-				out = append(out, styledLine("log: "+p))
+			// Only point at the log when the in-memory tail is capped; if the
+			// output is complete the log adds nothing.
+			if v.outputTruncated {
+				if p := m.logPathFor(v.name); p != "" {
+					out = append(out, styledLine("log: "+p))
+				}
 			}
 		}
 		for _, l := range lines {

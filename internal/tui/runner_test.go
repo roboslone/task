@@ -48,6 +48,12 @@ func TestStopPrintsFullFinalReport(t *testing.T) {
 	}
 	close(r.exited)
 	r.finalize()
+	if m.finalText != r.finalText {
+		t.Errorf("final frame text was not published to the model")
+	}
+	if got := m.render(); got != r.finalText {
+		t.Errorf("final frame does not render the published report")
+	}
 
 	tmp := t.TempDir()
 	outPath := filepath.Join(tmp, "stdout.txt")

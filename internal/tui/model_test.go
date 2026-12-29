@@ -377,7 +377,7 @@ func TestFinalReportKeepsStatusColors(t *testing.T) {
 	}
 }
 
-func TestFinalReportFallsBackToModelAndLogPath(t *testing.T) {
+func TestFinalReportFallsBackToModelOutput(t *testing.T) {
 	m := newTestModel()
 	m.height = 10
 	now := time.Now()
@@ -391,7 +391,7 @@ func TestFinalReportFallsBackToModelAndLogPath(t *testing.T) {
 	if !strings.Contains(out, "only line") {
 		t.Errorf("expected in-memory fallback output in:\n%s", out)
 	}
-	if !strings.Contains(out, "log: logs/build.log") {
-		t.Errorf("expected log path when the log is unavailable:\n%s", out)
+	if strings.Contains(out, "log:") {
+		t.Errorf("expected no log path when the in-memory output is complete:\n%s", out)
 	}
 }

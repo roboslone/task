@@ -161,6 +161,7 @@ func NewRunner(opts Options) (*Runner, error) {
 	}
 	r.model = newModel(opts.Concurrency, opts.NoColor, "")
 	r.model.dropped = &r.dropped
+	r.model.logDir = opts.LogDir
 	r.model.configure(opts.LogDisplay)
 	r.prog = tea.NewProgram(r.model,
 		tea.WithInput(os.Stdin),
@@ -215,6 +216,11 @@ func (r *Runner) finalize() {
 	}
 	r.finalDone = true
 	r.finalText = r.model.finalReportColor(r.opts.LogDir)
+	// Publish the same report to the model so the transient alternate-screen
+	// final frame matches what Stop prints after restoring the normal screen.
+	r.model.mu.Lock()
+	r.model.finalText = r.finalText
+	r.model.mu.Unlock()
 	close(r.finalized)
 }
 

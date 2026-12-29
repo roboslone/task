@@ -92,6 +92,8 @@ var (
 	Interactive         bool
 	TempDir             string
 	Coreutils           string
+	TUIRender           bool
+	Plain               bool
 )
 
 func init() {
@@ -150,6 +152,8 @@ func init() {
 	pflag.BoolVar(&DisableFuzzy, "disable-fuzzy", getConfig(config, "DISABLE_FUZZY", func() *bool { return config.DisableFuzzy }, false), "Disables fuzzy matching for task names.")
 	pflag.BoolVarP(&AssumeYes, "yes", "y", getConfig(config, "ASSUME_YES", func() *bool { return nil }, false), "Assume \"yes\" as answer to all prompts.")
 	pflag.BoolVar(&Interactive, "interactive", getConfig(config, "INTERACTIVE", func() *bool { return config.Interactive }, false), "Prompt for missing required variables.")
+	pflag.BoolVar(&TUIRender, "tui", false, "Live TUI renderer (requires an interactive terminal). Ignored for --list/--list-all/--json/--status/--summary/--dry.")
+	pflag.BoolVar(&Plain, "plain", false, "Force normal output even if the Taskfile or environment requests the TUI.")
 	pflag.BoolVarP(&Parallel, "parallel", "p", false, "Executes tasks provided on command line in parallel.")
 	pflag.BoolVarP(&Dry, "dry", "n", getConfig(config, "DRY", func() *bool { return nil }, false), "Compiles and prints tasks in the order that they would be run, without executing them.")
 	pflag.BoolVar(&Summary, "summary", false, "Show summary about a task.")

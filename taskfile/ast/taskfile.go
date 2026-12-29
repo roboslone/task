@@ -23,6 +23,7 @@ type Taskfile struct {
 	Location     string
 	Version      *semver.Version
 	Output       Output
+	Render       string
 	Method       string
 	Includes     *Includes
 	Set          []string
@@ -47,6 +48,9 @@ func (t1 *Taskfile) Merge(t2 *Taskfile, include *Include) error {
 	}
 	if t2.Output.IsSet() {
 		t1.Output = t2.Output
+	}
+	if t2.Render != "" {
+		t1.Render = t2.Render
 	}
 	if t1.Includes == nil {
 		t1.Includes = NewIncludes()
@@ -87,6 +91,7 @@ func (tf *Taskfile) UnmarshalYAML(node *yaml.Node) error {
 		var taskfile struct {
 			Version      *semver.Version
 			Output       Output
+			Render       string
 			Method       string
 			Includes     *Includes
 			Set          []string
@@ -105,6 +110,7 @@ func (tf *Taskfile) UnmarshalYAML(node *yaml.Node) error {
 		}
 		tf.Version = taskfile.Version
 		tf.Output = taskfile.Output
+		tf.Render = taskfile.Render
 		tf.Method = taskfile.Method
 		tf.Includes = taskfile.Includes
 		tf.Set = taskfile.Set

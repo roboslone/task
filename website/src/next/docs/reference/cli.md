@@ -294,6 +294,31 @@ task build --color=false
 NO_COLOR=1 task build
 ```
 
+### Terminal UI
+
+#### `--tui`
+
+Run tasks with the live terminal UI. Requires an interactive terminal. The
+TUI is ignored for `--list`, `--list-all`, `--json`, `--status`, `--summary`,
+and `--dry`.
+
+```bash
+task build --tui
+```
+
+Logs are written one file per task under `logs/<task>.log`. On failure the
+final frame and stderr show the log path for the failed task; successful runs
+do not print a log path.
+
+#### `--plain`
+
+Force normal output even if the Taskfile sets `render: tui` or
+`TASK_RENDER=tui`.
+
+```bash
+task build --plain
+```
+
 ### Task Information
 
 #### `--status`

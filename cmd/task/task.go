@@ -4,8 +4,11 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strconv"
+	"strings"
+	"syscall"
 
 	"github.com/spf13/pflag"
 
@@ -17,12 +20,16 @@ import (
 	"github.com/go-task/task/v3/internal/filepathext"
 	"github.com/go-task/task/v3/internal/flags"
 	"github.com/go-task/task/v3/internal/logger"
+	"github.com/go-task/task/v3/internal/term"
 	"github.com/go-task/task/v3/internal/version"
 	"github.com/go-task/task/v3/taskfile/ast"
 )
 
 func main() {
 	if err := run(); err != nil {
+		if lastRunInterrupted {
+			os.Exit(130)
+		}
 		l := &logger.Logger{
 			Stdout:  os.Stdout,
 			Stderr:  os.Stderr,
@@ -43,6 +50,9 @@ func main() {
 		l.Errf(logger.Red, "%v\n", err)
 		os.Exit(errors.CodeUnknown)
 	}
+	if lastRunInterrupted {
+		os.Exit(130)
+	}
 	os.Exit(errors.CodeOk)
 }
 
@@ -58,7 +68,7 @@ func emitCIErrorAnnotation(err error) {
 	fmt.Fprintf(os.Stdout, "::error title=Task failed::%v\n", err)
 }
 
-func run() error {
+func run() (err error) {
 	// Dispatched before flag validation: the args after __complete are the
 	// user's command line, not Task's own flags.
 	if complete.IsActive() {
@@ -200,11 +210,69 @@ func run() error {
 		e.InterceptInterruptSignals()
 	}
 
-	ctx := context.Background()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// The TUI is opt-in and only for interactive terminals. Explicit --tui
+	// without a TTY is an error; an implicit config/default request falls back
+	// to normal output.
+	tuiEnabled := false
+	if !flags.Plain && !flags.Dry && !flags.Summary && !flags.Status && !listOptions.ShouldListTasks() {
+		render := e.Taskfile.Render
+		if render == "" {
+			render = os.Getenv("TASK_RENDER")
+		}
+		tuiEnabled = flags.TUIRender || render == "tui"
+		if tuiEnabled {
+			if !term.IsTerminal() {
+				if flags.TUIRender {
+					return fmt.Errorf("task: --tui requires an interactive terminal (stdin and stdout must be TTYs)")
+				}
+				tuiEnabled = false
+			} else if e.CanPrompt() {
+				fmt.Fprintf(os.Stderr, "task: interactive prompts are active; using normal output instead of the TUI\n")
+				tuiEnabled = false
+			} else if interactive := e.InteractiveTasks(calls); len(interactive) > 0 {
+				fmt.Fprintf(os.Stderr, "task: interactive task(s) %s found; using normal output instead of the TUI\n", strings.Join(interactive, ", "))
+				tuiEnabled = false
+			}
+		}
+	}
+
+	var session *tuiSession
+	if tuiEnabled {
+		session, err = startTUISession(e, e.Concurrency, !flags.Color)
+		if err != nil {
+			return err
+		}
+		defer func() { session.finish(err) }()
+		session.runner.SetInterruptHandler(func() {
+			e.InterruptTUI()
+			cancel()
+		})
+
+		// SIGTERM/SIGHUP should cancel the run and restore the terminal, not
+		// leave the TUI owning the terminal. (Ctrl-C is handled by the TUI as
+		// a key event so it can cancel through the same context.)
+		sigCh := make(chan os.Signal, 1)
+		signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGINT)
+		go func() {
+			<-sigCh
+			e.InterruptTUI()
+			cancel()
+		}()
+	}
 
 	if flags.Status {
 		return e.Status(ctx, calls...)
 	}
 
-	return e.Run(ctx, calls...)
+	err = e.Run(ctx, calls...)
+	if err != nil {
+		if session != nil && e.TUIInterrupted() {
+			lastRunInterrupted = true
+		}
+		return err
+	}
+	return nil
 }

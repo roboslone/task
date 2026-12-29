@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"golang.org/x/sync/errgroup"
 	"mvdan.cc/sh/v3/interp"
@@ -20,6 +21,7 @@ import (
 	"github.com/go-task/task/v3/internal/slicesext"
 	"github.com/go-task/task/v3/internal/sort"
 	"github.com/go-task/task/v3/internal/summary"
+	"github.com/go-task/task/v3/internal/taskevents"
 	"github.com/go-task/task/v3/internal/templater"
 	"github.com/go-task/task/v3/taskfile/ast"
 )
@@ -82,6 +84,9 @@ func (e *Executor) Run(ctx context.Context, calls ...*Call) error {
 	if err != nil {
 		return err
 	}
+	if len(watchCalls) == 0 {
+		e.emitRunStarted()
+	}
 
 	g := &errgroup.Group{}
 	if e.Failfast {
@@ -101,7 +106,7 @@ func (e *Executor) Run(ctx context.Context, calls ...*Call) error {
 	}
 
 	if len(watchCalls) > 0 {
-		return e.watchTasks(watchCalls...)
+		return e.watchTasks(ctx, watchCalls...)
 	}
 
 	return nil
@@ -138,12 +143,16 @@ func (e *Executor) RunTask(ctx context.Context, call *Call) error {
 		}
 	}
 
+	start := time.Now()
+
 	t, err := e.FastCompiledTask(call)
 	if err != nil {
+		e.emitTaskFailure(call.Task, start, err)
 		return err
 	}
 	if !shouldRunOnCurrentPlatform(t.Platforms) {
 		e.Logger.VerboseOutf(logger.Yellow, `task: %q not for current platform - ignored\n`, call.Task)
+		e.emitTaskSkipped(t.Name(), start, "platform")
 		return nil
 	}
 
@@ -151,12 +160,16 @@ func (e *Executor) RunTask(ctx context.Context, call *Call) error {
 	// This gives a clear "missing required variables" error instead of a template error.
 	if !e.canPrompt() {
 		if err := e.areTaskRequiredVarsSet(t); err != nil {
+			e.emitTaskFailure(t.Name(), start, err)
 			return err
 		}
 	}
 
 	t, err = e.CompiledTask(call)
 	if err != nil {
+		if t != nil {
+			e.emitTaskFailure(t.Name(), start, err)
+		}
 		return err
 	}
 
@@ -169,6 +182,7 @@ func (e *Executor) RunTask(ctx context.Context, call *Call) error {
 			Coreutils: e.coreutils,
 		}); err != nil {
 			e.Logger.VerboseOutf(logger.Yellow, "task: if condition not met - skipped: %q\n", call.Task)
+			e.emitTaskSkipped(t.Name(), start, "if")
 			return nil
 		}
 	}
@@ -176,34 +190,50 @@ func (e *Executor) RunTask(ctx context.Context, call *Call) error {
 	// Prompt for missing required vars after if check (avoid prompting if task won't run)
 	prompted, err := e.promptTaskVars(t, call)
 	if err != nil {
+		e.emitTaskFailure(t.Name(), start, err)
 		return err
 	}
 	if prompted {
 		// Recompile with the new vars
 		t, err = e.FastCompiledTask(call)
 		if err != nil {
+			if t != nil {
+				e.emitTaskFailure(t.Name(), start, err)
+			}
 			return err
 		}
 	}
 
 	if err := e.areTaskRequiredVarsSet(t); err != nil {
+		e.emitTaskFailure(t.Name(), start, err)
 		return err
 	}
 
 	if err := e.areTaskRequiredVarsAllowedValuesSet(t); err != nil {
+		e.emitTaskFailure(t.Name(), start, err)
 		return err
 	}
 
 	if !e.Watch && atomic.AddInt32(e.taskCallCount[t.Task], 1) >= MaximumTaskCall {
-		return &errors.TaskCalledTooManyTimesError{
+		err := &errors.TaskCalledTooManyTimesError{
 			TaskName:        t.Task,
 			MaximumTaskCall: MaximumTaskCall,
 		}
+		e.emitTaskFailure(t.Name(), start, err)
+		return err
 	}
 
 	release := e.acquireConcurrencyLimit()
 	defer release()
 
+	e.emit(taskevents.Event{
+		Kind:      taskevents.TaskStart,
+		Task:      t.Name(),
+		Status:    taskevents.StatusRunning,
+		StartTime: start,
+	})
+
+	upToDate := false
 	if err = e.startExecution(ctx, t, func(ctx context.Context) error {
 		e.Logger.VerboseErrf(logger.Magenta, "task: %q started\n", call.Task)
 		if err := e.runDeps(ctx, t); err != nil {
@@ -221,7 +251,7 @@ func (e *Executor) RunTask(ctx context.Context, call *Call) error {
 				return err
 			}
 
-			upToDate, err := e.fingerprinter().UpToDate(ctx, t)
+			upToDate, err = e.fingerprinter().UpToDate(ctx, t)
 			if err != nil {
 				return err
 			}
@@ -234,6 +264,8 @@ func (e *Executor) RunTask(ctx context.Context, call *Call) error {
 					}
 					e.Logger.Errf(logger.Magenta, "task: Task %q is up to date\n", name)
 				}
+				e.emitTaskUpToDate(t.Name(), start)
+				upToDate = true
 				return nil
 			}
 		}
@@ -286,10 +318,69 @@ func (e *Executor) RunTask(ctx context.Context, call *Call) error {
 		e.Logger.VerboseErrf(logger.Magenta, "task: %q finished\n", call.Task)
 		return nil
 	}); err != nil {
-		return &errors.TaskRunError{TaskName: t.Name(), Err: err}
+		runErr := &errors.TaskRunError{TaskName: t.Name(), Err: err}
+		e.emitTaskFailure(t.Name(), start, runErr)
+		return runErr
 	}
 
+	if upToDate {
+		return nil
+	}
+
+	e.emitTaskSuccess(t.Name(), start)
 	return nil
+}
+
+// emitTaskSuccess/Failure/Skipped/UpToDate report task lifecycle events
+func (e *Executor) emitTaskSuccess(name string, start time.Time) {
+	end := time.Now()
+	e.emit(taskevents.Event{
+		Kind:      taskevents.TaskSuccess,
+		Task:      name,
+		Status:    taskevents.StatusSuccess,
+		StartTime: start,
+		EndTime:   end,
+		Elapsed:   end.Sub(start),
+	})
+}
+
+func (e *Executor) emitTaskFailure(name string, start time.Time, err error) {
+	end := time.Now()
+	e.emit(taskevents.Event{
+		Kind:      taskevents.TaskFailure,
+		Task:      name,
+		Status:    taskevents.StatusFailure,
+		StartTime: start,
+		EndTime:   end,
+		Elapsed:   end.Sub(start),
+		ExitCode:  exitCode(err),
+		Error:     errText(err),
+	})
+}
+
+func (e *Executor) emitTaskSkipped(name string, start time.Time, reason string) {
+	end := time.Now()
+	e.emit(taskevents.Event{
+		Kind:      taskevents.TaskSkipped,
+		Task:      name,
+		Status:    taskevents.StatusSkipped,
+		StartTime: start,
+		EndTime:   end,
+		Elapsed:   end.Sub(start),
+		Error:     reason,
+	})
+}
+
+func (e *Executor) emitTaskUpToDate(name string, start time.Time) {
+	end := time.Now()
+	e.emit(taskevents.Event{
+		Kind:      taskevents.TaskUpToDate,
+		Task:      name,
+		Status:    taskevents.StatusUpToDate,
+		StartTime: start,
+		EndTime:   end,
+		Elapsed:   end.Sub(start),
+	})
 }
 
 func (e *Executor) mkdir(t *ast.Task) error {
@@ -458,8 +549,21 @@ func (e *Executor) runCommand(ctx context.Context, t *ast.Task, call *Call, i in
 			return nil
 		}
 
+		// A TUI cannot own the terminal while a task needs it. Fall back to
+		// plain output and let the rest of the run continue normally.
+		if e.capture != nil && (t.Interactive || len(t.Prompt) > 0) {
+			_ = e.capture.Fallback()
+			e.capture = nil
+			fmt.Fprintf(os.Stderr, "task: interactive task %q found; switched to normal output\n", t.Name())
+		}
+		if e.capture != nil && !e.capture.Active() {
+			_ = e.capture.Fallback()
+			e.capture = nil
+			fmt.Fprintf(os.Stderr, "task: TUI unavailable; switched to normal output\n")
+		}
+
 		outputWrapper := e.Output
-		if t.Interactive {
+		if t.Interactive || e.capture != nil {
 			outputWrapper = output.Interleaved{}
 		}
 		vars, err := e.Compiler.FastGetVariables(t, call)
@@ -467,7 +571,14 @@ func (e *Executor) runCommand(ctx context.Context, t *ast.Task, call *Call, i in
 		if err != nil {
 			return fmt.Errorf("task: failed to get variables: %w", err)
 		}
-		stdOut, stdErr, closer := outputWrapper.WrapWriter(e.Stdout, e.Stderr, t.Prefix, outputTemplater)
+		cmdOut, cmdErr := e.Stdout, e.Stderr
+		stepID := ""
+		if e.capture != nil {
+			stepID = fmt.Sprintf("%s#%d", t.Name(), i)
+			cmdOut = e.capture.StepWriter(t.Name(), stepID, "out")
+			cmdErr = e.capture.StepWriter(t.Name(), stepID, "err")
+		}
+		stdOut, stdErr, closer := outputWrapper.WrapWriter(cmdOut, cmdErr, t.Prefix, outputTemplater)
 
 		err = execext.RunCommand(ctx, &execext.RunCommandOptions{
 			Command:   cmd.Cmd,
@@ -482,6 +593,9 @@ func (e *Executor) runCommand(ctx context.Context, t *ast.Task, call *Call, i in
 		})
 		if closeErr := closer(err); closeErr != nil {
 			e.Logger.Errf(logger.Red, "task: unable to close writer: %v\n", closeErr)
+		}
+		if e.capture != nil && stepID != "" {
+			e.capture.CloseStep(t.Name(), stepID, err)
 		}
 		if err != nil && timedOut(ctx, timeout) {
 			err = timeout

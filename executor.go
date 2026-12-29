@@ -3,17 +3,22 @@ package task
 import (
 	"io"
 	"os"
+	"os/exec"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/puzpuzpuz/xsync/v4"
 	"github.com/sajari/fuzzy"
+	"mvdan.cc/sh/v3/interp"
 
+	"github.com/go-task/task/v3/errors"
 	"github.com/go-task/task/v3/internal/execext"
 	"github.com/go-task/task/v3/internal/fingerprint"
 	"github.com/go-task/task/v3/internal/logger"
 	"github.com/go-task/task/v3/internal/output"
 	"github.com/go-task/task/v3/internal/sort"
+	"github.com/go-task/task/v3/internal/taskevents"
 	"github.com/go-task/task/v3/taskfile"
 	"github.com/go-task/task/v3/taskfile/ast"
 )
@@ -80,6 +85,10 @@ type (
 
 		fuzzyModel     *fuzzy.Model
 		fuzzyModelOnce sync.Once
+
+		capture        taskevents.Capture
+		tuiGeneration  atomic.Int64
+		tuiInterrupted atomic.Bool
 
 		promptedVars         *ast.Vars // vars collected via interactive prompts
 		concurrencySemaphore chan struct{}
@@ -688,4 +697,112 @@ type coreutilsOption struct {
 
 func (o *coreutilsOption) ApplyToExecutor(e *Executor) {
 	e.Coreutils = o.mode
+}
+
+// WithCapture installs an optional event/capture front-end (such as the live
+// TUI). When nil, the executor runs in the default plain mode and pays for
+// nothing beyond a nil check.
+func WithCapture(capture taskevents.Capture) *captureOption {
+	return &captureOption{capture: capture}
+}
+
+type captureOption struct {
+	capture taskevents.Capture
+}
+
+func (o *captureOption) ApplyToExecutor(e *Executor) {
+	e.capture = o.capture
+}
+
+func (e *Executor) emit(ev taskevents.Event) {
+	if e.capture != nil {
+		e.capture.Emit(ev)
+	}
+}
+
+func (e *Executor) TUIInterrupted() bool { return e.tuiInterrupted.Load() }
+
+// InterruptTUI marks the current TUI run as interrupted and cancels nothing
+// itself; the caller owns the context.
+func (e *Executor) InterruptTUI() { e.tuiInterrupted.Store(true) }
+
+// CanPrompt reports whether required-variable prompts can be shown.
+func (e *Executor) CanPrompt() bool { return e.canPrompt() }
+
+// InteractiveTasks returns the display names of tasks reachable from calls
+// that require terminal interaction (interactive tasks or confirmation
+// prompts). The TUI falls back to normal output when any of them would run.
+func (e *Executor) InteractiveTasks(calls []*Call) []string {
+	seen := make(map[string]bool)
+	var out []string
+	var walk func(call *Call) error
+	walk = func(call *Call) error {
+		t, err := e.FastCompiledTask(call)
+		if err != nil {
+			return err
+		}
+		if seen[t.Task] {
+			return nil
+		}
+		seen[t.Task] = true
+		if t.Interactive || len(t.Prompt) > 0 {
+			out = append(out, t.Name())
+		}
+		for _, d := range t.Deps {
+			if d.Task != "" {
+				if err := walk(&Call{Task: d.Task, Vars: d.Vars, Silent: d.Silent}); err != nil {
+					return err
+				}
+			}
+		}
+		for _, cmd := range t.Cmds {
+			if cmd.Task != "" {
+				if err := walk(&Call{Task: cmd.Task, Vars: cmd.Vars, Silent: cmd.Silent}); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	for _, c := range calls {
+		if err := walk(c); err != nil {
+			return nil
+		}
+	}
+	return out
+}
+
+func (e *Executor) emitRunStarted() {
+	if e.capture == nil {
+		return
+	}
+	e.capture.Emit(taskevents.Event{
+		Kind:       taskevents.RunStarted,
+		Generation: int(e.tuiGeneration.Add(1)),
+	})
+}
+
+func exitCode(err error) int {
+	if err == nil {
+		return 0
+	}
+	var runErr *errors.TaskRunError
+	if errors.As(err, &runErr) {
+		err = runErr.Err
+	}
+	if ec, ok := errors.AsType[interp.ExitStatus](err); ok {
+		return int(ec)
+	}
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		return ee.ExitCode()
+	}
+	return 1
+}
+
+func errText(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
 }

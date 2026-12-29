@@ -25,7 +25,7 @@ import (
 const defaultWaitTime = 100 * time.Millisecond
 
 // watchTasks start watching the given tasks
-func (e *Executor) watchTasks(calls ...*Call) error {
+func (e *Executor) watchTasks(parent context.Context, calls ...*Call) error {
 	tasks := make([]string, len(calls))
 	for i, c := range calls {
 		tasks[i] = c.Task
@@ -33,7 +33,7 @@ func (e *Executor) watchTasks(calls ...*Call) error {
 
 	e.Logger.Errf(logger.Green, "task: Started watching for tasks: %s\n", strings.Join(tasks, ", "))
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(parent)
 	for _, c := range calls {
 		go func() {
 			err := e.RunTask(ctx, c)
@@ -66,15 +66,26 @@ func (e *Executor) watchTasks(calls ...*Call) error {
 	}
 	defer broker.Stop()
 
-	closeOnInterrupt(broker)
+	// In TUI mode the terminal belongs to the TUI, so Ctrl-C is delivered as
+	// a key event that cancels the run context. The watch loop must then stop
+	// through that context instead of exiting the process from a signal
+	// handler (which would skip restoring the terminal). In plain mode the
+	// historical behavior is preserved: exit 0 on the first interrupt.
+	if e.capture == nil {
+		closeOnInterrupt(broker)
+	}
 
 	e.watchedDirs = xsync.NewMap[string, bool]()
-
 	broker.Start()
 
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		for {
 			select {
+			case <-parent.Done():
+				cancel()
+				return
 			case action, ok := <-broker.Next():
 				if !ok {
 					cancel()
@@ -103,7 +114,7 @@ func (e *Executor) watchTasks(calls ...*Call) error {
 				}
 
 				cancel()
-				ctx, cancel = context.WithCancel(context.Background())
+				ctx, cancel = context.WithCancel(parent)
 
 				e.Compiler.ResetCache()
 
@@ -141,8 +152,14 @@ func (e *Executor) watchTasks(calls ...*Call) error {
 		}
 	}()
 
-	<-make(chan struct{})
-	return nil
+	select {
+	case <-done:
+		return nil
+	case <-parent.Done():
+		cancel()
+		<-done
+		return nil
+	}
 }
 
 func isContextError(err error) bool {
